@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  clearLoginAttempts, hashPassword, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS, registerLoginAttempt, signToken, verifyPassword, verifyToken,
+  clearLoginAttempts, hashPassword, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS, registerLoginAttempt, signToken, tokenIssuedBeforePasswordChange, validateNewPassword, verifyPassword, verifyToken,
 } from '../auth.js'
 
 const SECRET = 'x'.repeat(40)
@@ -57,5 +57,31 @@ describe('giriş denemesi sınırı', () => {
     for (let i = 0; i < LOGIN_MAX_ATTEMPTS; i++) registerLoginAttempt(k, LOGIN_WINDOW_MS + 2)
     clearLoginAttempts(k)
     expect(registerLoginAttempt(k, LOGIN_WINDOW_MS + 3)).toBe(true)
+  })
+})
+
+describe('kullanıcı yönetimi', () => {
+  it('yeni şifre kuralları', () => {
+    const email = 'kadir@patika.com'
+    expect(validateNewPassword('doğru-at-pil-zımba', email)).toBeNull()
+    expect(validateNewPassword('kısa', email)).toMatch(/en az/)
+    expect(validateNewPassword(undefined, email)).toMatch(/zorunlu/)
+    expect(validateNewPassword('x'.repeat(300), email)).toMatch(/en fazla/)
+    expect(validateNewPassword(' '.repeat(12), email)).toMatch(/boşluk/)
+    expect(validateNewPassword('KADIR@patika.com', email)).toMatch(/e-posta/)
+    expect(validateNewPassword('aaaaaaaaaaaa', email)).toMatch(/basit/)
+    expect(validateNewPassword('ababababababab', email)).toMatch(/basit/)
+    expect(validateNewPassword('doğru-at-pil-zımba', email, 'doğru-at-pil-zımba')).toMatch(/eskisiyle aynı/)
+    expect(validateNewPassword('yeni-uzun-bir-şifre', email, 'doğru-at-pil-zımba')).toBeNull()
+  })
+  it('şifre değişmeden önce üretilen belirteç geçersiz; aynı saniyede ve sonrasında üretilen geçerli', () => {
+    const changed = new Date('2026-12-18T12:00:00.000Z')
+    const sec = Math.floor(changed.getTime() / 1000)
+    expect(tokenIssuedBeforePasswordChange(sec - 1, changed)).toBe(true)
+    expect(tokenIssuedBeforePasswordChange(sec, changed)).toBe(false)
+    expect(tokenIssuedBeforePasswordChange(sec + 5, changed)).toBe(false)
+    expect(tokenIssuedBeforePasswordChange(sec - 1000, null)).toBe(false)
+    expect(tokenIssuedBeforePasswordChange(sec - 1, changed.toISOString())).toBe(true)
+    expect(tokenIssuedBeforePasswordChange(sec - 1, 'bozuk')).toBe(false)
   })
 })

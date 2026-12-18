@@ -23,6 +23,8 @@ export function handle(fn: Handler) {
   return async (req: Request, res: Response) => {
     try {
       const user = await requireUser(req)
+      // Geçici şifreyle giren kullanıcı önce kendi şifresini belirler.
+      if (user.mustChangePassword) throw new HttpError(403, 'Önce şifrenizi değiştirin')
       const out = await fn({ user, req, res })
       if (!res.headersSent) res.json(out ?? { ok: true })
     } catch (e) {

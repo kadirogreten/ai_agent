@@ -37,6 +37,28 @@ export async function verifyPassword(password: string, stored: string): Promise<
   }
 }
 
+export const MAX_PASSWORD_LENGTH = 256
+
+/** Yeni şifre kuralları. Hata metni döner; uygunsa null. */
+export function validateNewPassword(password: unknown, email: string, currentPassword?: string): string | null {
+  if (typeof password !== 'string') return 'Yeni şifre zorunlu'
+  if (password.length < MIN_PASSWORD_LENGTH) return `Şifre en az ${MIN_PASSWORD_LENGTH} karakter olmalı`
+  if (password.length > MAX_PASSWORD_LENGTH) return `Şifre en fazla ${MAX_PASSWORD_LENGTH} karakter olabilir`
+  if (password.trim().length === 0) return 'Şifre yalnız boşluktan oluşamaz'
+  const local = email.split('@')[0]?.toLowerCase() ?? ''
+  if (password.toLowerCase() === email.toLowerCase() || (local.length >= 4 && password.toLowerCase() === local)) return 'Şifre e-posta adresinizle aynı olamaz'
+  if (new Set(password).size < 4) return 'Şifre çok basit; daha farklı karakterler kullanın'
+  if (currentPassword != null && password === currentPassword) return 'Yeni şifre eskisiyle aynı olamaz'
+  return null
+}
+
+/** Şifre değiştikten önce üretilmiş oturum belirteci geçersizdir (iat saniye hassasiyetindedir). */
+export function tokenIssuedBeforePasswordChange(iat: number, passwordChangedAt: Date | string | null | undefined): boolean {
+  if (passwordChangedAt == null) return false
+  const ms = new Date(passwordChangedAt).getTime()
+  return Number.isFinite(ms) && iat < Math.floor(ms / 1000)
+}
+
 /** Kullanıcı bulunamadığında da aynı süreyi harcamak için (zamanlama ile e-posta sızdırmayı önler). */
 const DUMMY_HASH = `scrypt$${N}$${R}$${P}$${Buffer.alloc(16, 1).toString('base64')}$${Buffer.alloc(KEYLEN, 1).toString('base64')}`
 export async function burnPasswordCheck(password: string): Promise<void> {

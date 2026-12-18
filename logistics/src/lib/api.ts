@@ -48,6 +48,36 @@ export async function login(email: string, password: string): Promise<void> {
   setSession({ token: r.token, expiresAt: Date.now() + r.expires_in * 1000, user: r.user })
 }
 
+/** Lojistik dışındaki oturumlu uçlar (/api/auth, /api/users). */
+async function authed<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const s = getSession()
+  if (!s) throw new ApiError(401, 'Oturum gerekli')
+  try {
+    return await send<T>(method, url, body, s.token)
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) setSession(null)
+    throw e
+  }
+}
+
+/** Şifre değişince sunucu yeni oturum belirteci verir; diğer oturumlar düşer. */
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  const s = getSession()
+  if (!s) throw new ApiError(401, 'Oturum gerekli')
+  // 401 burada "oturum düştü" değil "istek reddedildi" olabilir; oturumu silmeden hatayı göster.
+  const r = await send<{ token: string; expires_in: number; user: SessionUser }>('POST', '/api/auth/change-password', { current_password: currentPassword, new_password: newPassword }, s.token)
+  setSession({ token: r.token, expiresAt: Date.now() + r.expires_in * 1000, user: r.user })
+}
+
+export type OrgUser = { id: string; email: string; full_name: string; role: 'admin' | 'member'; is_active: boolean; must_change_password: boolean; last_login_at: string | null; created_at: string }
+export const usersApi = {
+  list: () => authed<{ users: OrgUser[]; me: string }>('GET', '/api/users'),
+  create: (p: { email: string; full_name: string; role: 'admin' | 'member' }) => authed<{ user: OrgUser; temp_password: string }>('POST', '/api/users', p),
+  update: (id: string, p: Partial<Pick<OrgUser, 'full_name' | 'role' | 'is_active'>>) => authed<{ user: OrgUser }>('PATCH', `/api/users/${id}`, p),
+  resetPassword: (id: string) => authed<{ user: OrgUser; temp_password: string }>('POST', `/api/users/${id}/reset-password`),
+  remove: (id: string) => authed<{ deleted: boolean }>('DELETE', `/api/users/${id}`),
+}
+
 export function logout(): void {
   setSession(null)
 }

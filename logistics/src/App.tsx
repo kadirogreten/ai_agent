@@ -11,10 +11,14 @@ import Parties from '@/pages/Parties'
 import PortGuide from '@/pages/PortGuide'
 import Approvals from '@/pages/Approvals'
 import Tutorial from '@/pages/Tutorial'
+import Users from '@/pages/Users'
+import Account, { ForcedPasswordChange } from '@/pages/Account'
 
 export default function App() {
   const session = useSession()
   if (!session) return <Login />
+  // Geçici şifreyle giren kullanıcı önce kendi şifresini belirler (sunucu da diğer istekleri reddeder).
+  if (session.user.must_change_password) return <ForcedPasswordChange />
   return (
     <Routes>
       <Route element={<AppShell user={session.user} />}>
@@ -22,6 +26,8 @@ export default function App() {
         <Route path="isler" element={<Jobs />} />
         <Route path="isler/:id" element={<JobDetail />} />
         <Route path="isler/:id/duzenle" element={<EditJob />} />
+        <Route path="hesap" element={<Account />} />
+        {session.user.role === 'admin' && <Route path="kullanicilar" element={<Users />} />}
         <Route path="baslangic" element={<Tutorial />} />
         <Route path="onaylar" element={<Approvals />} />
         <Route path="taraflar" element={<Parties />} />

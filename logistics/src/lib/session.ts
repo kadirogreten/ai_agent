@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-export type SessionUser = { id: string; email: string; full_name: string; role: string }
+export type SessionUser = { id: string; email: string; full_name: string; role: string; must_change_password?: boolean }
 export type Session = { token: string; expiresAt: number; user: SessionUser }
 
 const KEY = 'agentarmy.logistics.session'
