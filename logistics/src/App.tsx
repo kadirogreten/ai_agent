@@ -10,6 +10,7 @@ import EditJob from '@/pages/EditJob'
 import Parties from '@/pages/Parties'
 import PortGuide from '@/pages/PortGuide'
 import Approvals from '@/pages/Approvals'
+import Tutorial from '@/pages/Tutorial'
 
 export default function App() {
   const session = useSession()
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="isler" element={<Jobs />} />
         <Route path="isler/:id" element={<JobDetail />} />
         <Route path="isler/:id/duzenle" element={<EditJob />} />
+        <Route path="baslangic" element={<Tutorial />} />
         <Route path="onaylar" element={<Approvals />} />
         <Route path="taraflar" element={<Parties />} />
         <Route path="rehber" element={<PortGuide />} />

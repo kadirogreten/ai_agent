@@ -23,7 +23,7 @@ const placeText = (p: Party) => [p.city, p.country].filter(Boolean).join(', ') |
 
 type Draft = {
   name: string; roles: PartyRole[]; country: string; city: string; coverage: string; language: 'tr' | 'en'
-  contacts: { name: string; title: string; email: string; phone: string }[]; consignee_block: string; notes: string; is_active: boolean
+  contacts: { name: string; title: string; email: string; phone: string }[]; consignee_block: string; notes: string; is_active: boolean; margin_pct: string
 }
 const emptyContact = () => ({ name: '', title: '', email: '', phone: '' })
 const toDraft = (p?: Party): Draft => ({
@@ -31,6 +31,7 @@ const toDraft = (p?: Party): Draft => ({
   language: p?.language ?? 'en',
   contacts: p?.contacts?.length ? p.contacts.map((c) => ({ name: c.name ?? '', title: c.title ?? '', email: c.email ?? '', phone: c.phone ?? '' })) : [emptyContact()],
   consignee_block: p?.consignee_block ?? '', notes: p?.notes ?? '', is_active: p?.is_active ?? true,
+  margin_pct: p?.margin_pct == null ? '' : String(p.margin_pct),
 })
 
 function PartyForm({ party, onDone, onCancel }: { party?: Party; onDone: (p: Party) => void; onCancel: () => void }) {
@@ -41,11 +42,13 @@ function PartyForm({ party, onDone, onCancel }: { party?: Party; onDone: (p: Par
   const setContact = (i: number, patch: Partial<Draft['contacts'][number]>) => set({ contacts: d.contacts.map((c, k) => (k === i ? { ...c, ...patch } : c)) })
   const toggleRole = (r: PartyRole) => set({ roles: d.roles.includes(r) ? d.roles.filter((x) => x !== r) : [...d.roles, r] })
   const showConsignee = d.roles.some((r) => r === 'destination_agent' || r === 'boat_agent')
+  const isCustomer = d.roles.includes('customer')
 
   async function save() {
     setSaving(true); setError(null)
     try {
-      const body = { ...d, consignee_block: showConsignee ? d.consignee_block : (party?.consignee_block ?? '') }
+      const body = { ...d, consignee_block: showConsignee ? d.consignee_block : (party?.consignee_block ?? ''),
+        margin_pct: isCustomer && d.margin_pct.trim() !== '' ? Number(d.margin_pct.replace(',', '.')) : null }
       const r = party ? await api.updateParty(party.id, body) : await api.createParty(body)
       onDone(r.party)
     } catch (e) {
@@ -102,6 +105,13 @@ function PartyForm({ party, onDone, onCancel }: { party?: Party; onDone: (p: Par
         <div><Button variant="secondary" onClick={() => set({ contacts: [...d.contacts, emptyContact()] })} disabled={d.contacts.length >= 30}><Plus size={16} aria-hidden /> Kişi ekle</Button></div>
       </fieldset>
 
+      {isCustomer && (
+        <div className="flex max-w-xs flex-col gap-1.5">
+          <label htmlFor="pf-margin" className="label">Kâr marjı (%)</label>
+          <input id="pf-margin" inputMode="decimal" className="field text-right" value={d.margin_pct} onChange={(e) => set({ margin_pct: e.target.value })} placeholder="Örn. 15" />
+          <span className="hint">Teklifte satış tutarı önerisi bu marjla hesaplanır; teklifte elle değiştirebilirsiniz.</span>
+        </div>
+      )}
       {showConsignee && (
         <div className="flex flex-col gap-1.5">
           <label htmlFor="pf-cons" className="label">Consignee bloğu</label>
@@ -179,6 +189,7 @@ function Detail({ p, activity, onEdit, onAsk, onDeleted }: { p: Party; activity?
         <dl className="m-0 grid grid-cols-[110px_1fr] gap-x-3 gap-y-2 text-sm">
           <dt className="text-ink-2">Kapsam</dt><dd className="m-0">{p.coverage ?? '—'}</dd>
           <dt className="text-ink-2">Yazışma dili</dt><dd className="m-0">{p.language === 'tr' ? 'Türkçe' : 'İngilizce'}</dd>
+          {p.roles.includes('customer') && (<><dt className="text-ink-2">Kâr marjı</dt><dd className="m-0">{p.margin_pct == null ? 'Tanımlı değil' : `%${String(p.margin_pct).replace('.', ',')}`}</dd></>)}
         </dl>
         {lq && (
           <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-subtle p-3">

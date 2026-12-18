@@ -27,7 +27,7 @@ export default function Dashboard() {
 
       {total === 0 ? (
         <EmptyState title="İlk işinizi oluşturun" desc="Müşteri talebini formla girin; sistem eksik bilgileri işaretler ve ücrete esas ağırlığı hesaplar."
-          action={<LinkButton to="/yeni">Yeni iş</LinkButton>} />
+          action={<span className="flex flex-wrap justify-center gap-2"><LinkButton to="/yeni">Yeni iş</LinkButton><LinkButton to="/baslangic" variant="secondary">Başlangıç rehberi</LinkButton></span>} />
       ) : (
         <>
           <section className="flex flex-col gap-3">

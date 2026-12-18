@@ -139,6 +139,7 @@ function DispatchForm({ p, onDone, onCancel }: { p: OpsData['pickups'][number]; 
         <F id="dp-dn" label="Şoför"><input id="dp-dn" className="field" value={d.driver_name} onChange={(e) => setD({ ...d, driver_name: e.target.value })} /></F>
         <F id="dp-dp" label="Şoför telefonu"><input id="dp-dp" inputMode="tel" className="field" value={d.driver_phone} onChange={(e) => setD({ ...d, driver_phone: e.target.value })} /></F>
       </div>
+      <span className="hint">Şoför ve araç bilgisi arşivlenmez; iş kapanınca sistemden silinir.</span>
       {error && <ErrorState message={error.message} details={error.details} />}
       <div className="flex justify-end gap-2"><Button variant="secondary" onClick={onCancel} disabled={saving}>Vazgeç</Button><Button type="submit" disabled={saving}>{saving ? 'Kaydediliyor…' : 'Kaydet'}</Button></div>
     </form>

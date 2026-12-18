@@ -42,6 +42,7 @@ export type Party = {
   contacts: PartyContact[]
   consignee_block: string | null
   is_active: boolean
+  margin_pct: number | null
 }
 export type PartyContact = { name: string | null; title: string | null; email: string | null; phone: string | null }
 export type PartyBody = Partial<Omit<Party, 'id' | 'contacts'>> & { contacts?: Partial<PartyContact>[] }
@@ -52,7 +53,7 @@ export type ShipmentDetail = {
   shipment: ShipmentListRow & {
     customer_ref: string | null; cargo_type: string; notes: string | null; consignee_block: string | null
     stackable: boolean | null; flight_preference: string | null
-    customer: { id: string; name: string } | null
+    customer: { id: string; name: string; margin_pct?: number | null } | null
   }
   pickups: Array<{ id: string; seq: number; company: string | null; address: string | null; city: string | null; country: string | null
     contact_name: string | null; contact_phone: string | null; ready_now: boolean; ready_date: string | null; city_limits_only: boolean }>

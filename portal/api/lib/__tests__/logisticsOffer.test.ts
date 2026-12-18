@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { infoChecklist, initialState, parsePartyInput, parseShipmentPayload } from '../logistics/shipment'
 import {
-  OFFER_TRANSITIONS, computeOfferTotals, defaultOfferSteps, packageLines, parseOfferInput, parseQuoteInput, renderCostRequest, renderOfferText,
+  OFFER_TRANSITIONS, QUOTE_TO_LINE, computeOfferTotals, defaultOfferSteps, packageLines, parseOfferInput, parseQuoteInput, renderCostRequest, renderOfferText, suggestSale,
 } from '../logistics/offer'
 
 const PARTY = '11111111-1111-4111-8111-111111111111'
@@ -74,5 +75,47 @@ describe('maliyet sorgusu metni', () => {
   it('paket satırı ölçü ve ağırlığı birleştirir', () => {
     expect(packageLines([{ quantity: 2, length_cm: 60, width_cm: 40, height_cm: 40, weight_kg: 20.5 }, { quantity: 1, length_cm: null, width_cm: null, height_cm: null, weight_kg: 5 }]))
       .toEqual(['2x 60x40x40cm 20,5kg', '1x 5kg'])
+  })
+})
+
+describe('18.12 kararları', () => {
+  it('satış önerisi: maliyet × (1 + marj), yukarı tam birime; marj 0 ise maliyetin kendisi', () => {
+    expect(suggestSale(1290, 15)).toBe(1484) // 1483,50 → 1484
+    expect(suggestSale(700, 10)).toBe(770)
+    expect(suggestSale(501, 7.8)).toBe(541) // 540,078 → 541
+    expect(suggestSale(100, 0)).toBe(100)
+    expect(suggestSale(1000, 10)).toBe(1100) // kayan nokta: 1100,0000001 → 1101 olmamalı
+    expect(QUOTE_TO_LINE.airfreight).toEqual({ step: 'af', line: 0 })
+    expect(QUOTE_TO_LINE.dob).toEqual({ step: 'dob', line: 1 })
+  })
+  it('müşteri marjı 0–500 arasında; boşsa tanımsız', () => {
+    expect(parsePartyInput({ name: 'Orontes', roles: ['customer'], margin_pct: '12,5' }).value?.margin_pct).toBe(12.5)
+    expect(parsePartyInput({ name: 'Orontes', roles: ['customer'] }).value?.margin_pct).toBeNull()
+    expect(parsePartyInput({ name: 'Orontes', roles: ['customer'], margin_pct: 0 }).value?.margin_pct).toBe(0)
+    expect(parsePartyInput({ name: 'Orontes', roles: ['customer'], margin_pct: -1 }).ok).toBe(false)
+    expect(parsePartyInput({ name: 'Orontes', roles: ['customer'], margin_pct: 501 }).ok).toBe(false)
+  })
+  it('tehlikeli madde: MSDS gelmeden Talep\'te bekler, gelince Maliyet\'e geçer; eksik bilgi her zaman önce gelir', () => {
+    const full = parseShipmentPayload({ shipment: { origin_country: 'Türkiye', delivery_mode: 'airport', dest_airport: 'DSS', deadline: '2026-12-28', cargo_type: 'dg' },
+      pickups: [{ city: 'İstanbul', address: 'Tuzla', ready_now: true }], packages: [{ quantity: 1, length_cm: 30, width_cm: 40, height_cm: 50, weight_kg: 20 }] }).value!
+    const checks = infoChecklist(full)
+    expect(checks.every((c) => c.ok)).toBe(true)
+    expect(initialState(checks, 'dg')).toMatchObject({ stage: 'talep' })
+    expect(initialState(checks, 'dg').next_step).toContain('MSDS')
+    expect(initialState(checks, 'dg', true)).toMatchObject({ stage: 'maliyet' })
+    expect(initialState(checks, 'general')).toMatchObject({ stage: 'maliyet' })
+    const missing = checks.map((c, i) => (i === 0 ? { ...c, ok: false } : c))
+    expect(initialState(missing, 'dg', true).stage).toBe('talep')
+  })
+  it('tehlikeli madde: sorgu metni MSDS ve özel paketlemeyi sorar; teklif kalıbına DG satırı eklenir', () => {
+    const rc = { ...ctx, cargo_type: 'dg', reference: 'PML262332', vessel_name: null, vessel_eta: null, deadline: null, pickup_lines: [], ready_line: null }
+    expect(renderCostRequest('airfreight', rc).body).toContain('DANGEROUS GOODS')
+    expect(renderCostRequest('airfreight', { ...rc, cargo_type: 'general' }).body).not.toContain('DANGEROUS')
+    expect(defaultOfferSteps(true, 'Airfreight', true)[0].lines.map((l) => l.label)).toContain('DG Handling & Special Packing')
+    expect(defaultOfferSteps(true)[0].lines).toHaveLength(4)
+  })
+  it('elle girilen referans kabul edilir ve büyük harfe çevrilir', () => {
+    expect(parseShipmentPayload({ shipment: { reference: 'pml262345' } }).value?.shipment.reference).toBe('PML262345')
+    expect(parseShipmentPayload({ shipment: { reference: 'PML 26;drop' } }).ok).toBe(false)
   })
 })

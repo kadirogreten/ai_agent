@@ -64,6 +64,7 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
   const [customerId, setCustomerId] = useState(s0?.customer?.id ?? '')
   const [newCustomer, setNewCustomer] = useState('')
   const [addingCustomer, setAddingCustomer] = useState(false)
+  const [reference, setReference] = useState('')
   const [customerRef, setCustomerRef] = useState(s0?.customer_ref ?? '')
   const [originCountry, setOriginCountry] = useState(s0?.origin_country ?? '')
   const [pickups, setPickups] = useState<PickupForm[]>(() => initial?.pickups.length
@@ -106,7 +107,7 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
 
   const raw = useMemo(() => ({
     shipment: {
-      customer_party_id: customerId || null, customer_ref: customerRef, origin_country: originCountry,
+      ...(editing ? {} : { reference }), customer_party_id: customerId || null, customer_ref: customerRef, origin_country: originCountry,
       delivery_mode: deliveryMode, dest_airport: destAirport, vessel_name: deliveryMode === 'vessel' ? vesselName : '',
       dest_port: deliveryMode === 'vessel' ? destPort : '', vessel_eta: deliveryMode === 'vessel' ? vesselEta : '',
       deadline, cargo_type: cargoType, stackable, flight_preference: flightPref || null, notes, source: 'form',
@@ -120,7 +121,7 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
       .filter((p) => p.weight_kg || p.length_cm || p.width_cm || p.height_cm)
       .map((p) => ({ ...p, quantity: p.quantity === '' ? 1 : Number(p.quantity), stackable, pickup_index: pickups.length === 1 ? 0 : null })),
     items: [],
-  }), [customerId, customerRef, originCountry, deliveryMode, destAirport, vesselName, destPort, vesselEta, deadline, cargoType, stackable, flightPref, notes, pickups, packages])
+  }), [editing, reference, customerId, customerRef, originCountry, deliveryMode, destAirport, vesselName, destPort, vesselEta, deadline, cargoType, stackable, flightPref, notes, pickups, packages])
 
   // Aynı doğrulama ve hesap kodu API'de de çalışır (@shared); burada yalnız anlık geri bildirim içindir.
   const parsed = useMemo(() => parseShipmentPayload(raw), [raw])
@@ -194,6 +195,11 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
               <Button variant="secondary" onClick={addCustomer} disabled={addingCustomer || !newCustomer.trim()}><Plus size={16} aria-hidden /> Ekle</Button>
             </div>
             {customerError && <p role="alert" className="m-0 text-sm text-bad">{customerError}</p>}
+            {!editing && (
+              <Field id="pmlref" label="PML referansı" hint="Numarayı kendi sisteminizden aldıysanız yazın (örn. PML262345). Boş bırakırsanız sıradaki numara verilir." className="max-w-xs">
+                <input id="pmlref" className="field uppercase" maxLength={32} value={reference} onChange={(e) => setReference(e.target.value.toUpperCase())} placeholder="Otomatik" />
+              </Field>
+            )}
           </Section>
 
           <Section n={2} title="Toplama" desc="Kargo nereden ve ne zaman alınacak?">

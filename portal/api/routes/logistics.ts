@@ -8,7 +8,7 @@
 import { Router, type Request, type Response } from 'express'
 import { pgCode, query, queryOne } from '../lib/db.js'
 import { HttpError, requireUser, type AuthedUser } from '../lib/requireUser.js'
-import { assumedDimsFor, chargeableWeight, type PackageInput } from '../lib/logistics/calc.js'
+import { assumedDimsFor, chargeableWeight, parseReference, type PackageInput } from '../lib/logistics/calc.js'
 import {
   STAGES, UUID_RE, infoChecklist, initialState, parsePartyInput, parseShipmentPayload,
   type PackageRow, type PickupInput, type ShipmentInput,
@@ -111,6 +111,12 @@ router.post('/shipments', handle(async ({ user, req, res }) => {
     const r = await queryOne<{ id: string }>('SELECT lg_create_shipment($1, $2, $3::jsonb) AS id',
       [user.orgId, user.userId, JSON.stringify({ shipment: { ...shipment, ...init }, pickups, packages, items })])
     id = r!.id
+    // Elle girilen PML numarası sayacın ilerisindeyse sayaç ona çekilir; sonraki otomatik numara çakışmaz.
+    const manual = shipment.reference ? parseReference(shipment.reference) : null
+    if (manual) {
+      await query(`INSERT INTO lg_ref_counters (org_id, year, last_seq) VALUES ($1, $2, $3)
+                   ON CONFLICT (org_id, year) DO UPDATE SET last_seq = GREATEST(lg_ref_counters.last_seq, EXCLUDED.last_seq)`, [user.orgId, manual.year, manual.seq])
+    }
   } catch (e) {
     const code = pgCode(e)
     if (code === '23505') throw new HttpError(409, 'Bu referansla bir iş zaten var')
@@ -121,9 +127,9 @@ router.post('/shipments', handle(async ({ user, req, res }) => {
   res.status(201).json({ shipment: row, checklist: checks })
 }))
 
-async function loadShipment(orgId: string, id: string) {
+export async function loadShipment(orgId: string, id: string) {
   const shipment = await queryOne<Row>(`
-    SELECT s.*, CASE WHEN c.id IS NULL THEN NULL ELSE json_build_object('id', c.id, 'name', c.name) END AS customer
+    SELECT s.*, CASE WHEN c.id IS NULL THEN NULL ELSE json_build_object('id', c.id, 'name', c.name, 'margin_pct', c.margin_pct, 'language', c.language) END AS customer
       FROM lg_shipments s LEFT JOIN lg_parties c ON c.id = s.customer_party_id
      WHERE s.id = $1 AND s.org_id = $2`, [id, orgId])
   if (!shipment) throw new HttpError(404, 'İş bulunamadı')
@@ -148,6 +154,24 @@ async function loadShipment(orgId: string, id: string) {
 }
 
 router.get('/shipments/:id', handle(async ({ user, req }) => loadShipment(user.orgId, idParam(req))))
+
+export async function msdsReceived(shipmentId: string): Promise<boolean> {
+  return !!(await queryOne(`SELECT 1 AS x FROM lg_documents WHERE shipment_id = $1 AND kind = 'msds' AND status IN ('received','sent')`, [shipmentId]))
+}
+
+/**
+ * MSDS durumu değişince tehlikeli madde işinin başlangıç durumu yeniden hesaplanır.
+ * Yalnız aşama değişiyorsa veya iş hâlâ Talep'teyse yazar; Maliyet'te ilerlemiş bir işin "sıradaki adım" metnini ezmez.
+ */
+export async function recomputeEarlyState(orgId: string, id: string): Promise<void> {
+  const d = await loadShipment(orgId, id)
+  const cur = d.shipment.stage as string
+  if (cur !== 'talep' && cur !== 'maliyet') return
+  if (await queryOne(`SELECT 1 AS x FROM lg_offers WHERE shipment_id = $1 AND status <> 'superseded'`, [id])) return
+  const init = initialState(d.checklist, d.shipment.cargo_type as ShipmentInput['cargo_type'], await msdsReceived(id))
+  if (init.stage === cur && cur !== 'talep') return
+  await query('UPDATE lg_shipments SET stage = $2, waiting_on = $3, next_step = $4 WHERE id = $1 AND org_id = $5', [id, init.stage, init.waiting_on, init.next_step, orgId])
+}
 
 /** Güncellenebilir metin kolonları. Kolon adları yalnız bu sabit listeden gelir (SQL'e kullanıcı girdisi karışmaz). */
 const PATCH_TEXT = ['customer_ref', 'vessel_name', 'vessel_imo', 'dest_port', 'dest_airport', 'dest_country', 'origin_country',
@@ -216,7 +240,7 @@ router.put('/shipments/:id', handle(async ({ user, req }) => {
   // Referans ve kaynak değişmez. Aşama yalnız iş henüz Talep/Maliyet'teyken eksik bilgiye göre yeniden belirlenir.
   const { reference: _ref, source: _src, raw_request: _raw, ...fields } = shipment as ShipmentInput & Row
   const early = cur.stage === 'talep' || cur.stage === 'maliyet'
-  const state = early ? initialState(infoChecklist(parsed.value), shipment.cargo_type) : {}
+  const state = early ? initialState(infoChecklist(parsed.value), shipment.cargo_type, await msdsReceived(id)) : {}
   try {
     await queryOne('SELECT lg_update_shipment($1, $2, $3::jsonb)', [user.orgId, id, JSON.stringify({ shipment: { ...fields, ...state }, pickups, packages })])
   } catch (e) {
@@ -298,7 +322,7 @@ router.get('/parties', handle(async ({ user, req }) => {
   return { parties }
 }))
 
-const PARTY_COLS = ['name', 'roles', 'country', 'city', 'coverage', 'language', 'contacts', 'consignee_block', 'notes', 'is_active'] as const
+const PARTY_COLS = ['name', 'roles', 'country', 'city', 'coverage', 'language', 'contacts', 'consignee_block', 'notes', 'is_active', 'margin_pct'] as const
 
 function partyParams(v: Record<string, unknown>): unknown[] {
   return PARTY_COLS.map((c) => (c === 'contacts' ? JSON.stringify(v[c]) : v[c]))
@@ -310,7 +334,7 @@ router.post('/parties', handle(async ({ user, req, res }) => {
   try {
     const row = await queryOne<Row>(
       `INSERT INTO lg_parties (org_id, ${PARTY_COLS.join(', ')})
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11) RETURNING *`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12) RETURNING *`,
       [user.orgId, ...partyParams(parsed.value)])
     res.status(201).json({ party: row })
   } catch (e) {
@@ -326,7 +350,7 @@ router.put('/parties/:id', handle(async ({ user, req }) => {
   try {
     const row = await queryOne<Row>(
       `UPDATE lg_parties SET name = $3, roles = $4, country = $5, city = $6, coverage = $7, language = $8,
-              contacts = $9::jsonb, consignee_block = $10, notes = $11, is_active = $12
+              contacts = $9::jsonb, consignee_block = $10, notes = $11, is_active = $12, margin_pct = $13
         WHERE id = $1 AND org_id = $2 RETURNING *`,
       [id, user.orgId, ...partyParams(parsed.value)])
     if (!row) throw new HttpError(404, 'Taraf bulunamadı')

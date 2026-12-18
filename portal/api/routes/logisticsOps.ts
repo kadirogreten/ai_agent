@@ -10,7 +10,7 @@ import {
   BOOKING_COLS, DOC_KINDS, expectedDocs, flowFromMilestones, parseBookingInput, parseDispatchInput, parseDocInput, parseMilestoneInput,
   type DocKind, type MilestoneRow,
 } from '../lib/logistics/ops.js'
-import { handle, idParam } from './logistics.js'
+import { handle, idParam, recomputeEarlyState } from './logistics.js'
 
 const router = Router()
 type Row = Record<string, unknown>
@@ -42,6 +42,10 @@ async function syncFlow(shipmentId: string): Promise<void> {
             closed_at = CASE WHEN $2 = 'kapandi' THEN COALESCE(closed_at, now()) ELSE NULL END
       WHERE id = $1 AND stage = ANY($6::text[])`,
     [shipmentId, f.stage, f.waiting_on, f.next_step, f.blocked, OPS_STAGES])
+  // Karar 18.12: şoför bilgisi arşivlenmez. İş kapanınca silinir (arşiv e-postadır).
+  if (f.stage === 'kapandi') {
+    await query('UPDATE lg_pickups SET driver_name = NULL, driver_phone = NULL, vehicle_plate = NULL WHERE shipment_id = $1', [shipmentId])
+  }
 }
 
 router.get('/shipments/:id/ops', handle(async ({ user, req }) => {
@@ -138,6 +142,7 @@ router.put('/shipments/:id/documents/:kind', handle(async ({ user, req }) => {
     `INSERT INTO lg_documents (shipment_id, kind, status, reference, note, updated_by) VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (shipment_id, kind) DO UPDATE SET status = EXCLUDED.status, reference = EXCLUDED.reference, note = EXCLUDED.note, updated_by = EXCLUDED.updated_by`,
     [s.id, kind, v.status, v.reference, v.note, user.userId])
+  if (kind === 'msds') await recomputeEarlyState(user.orgId, s.id as string)
   return { ok: true }
 }))
 

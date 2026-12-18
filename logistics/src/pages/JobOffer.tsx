@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Check, Copy, Plus, Trash2 } from 'lucide-react'
 import {
-  CURRENCIES, CURRENCY_SYMBOL, OFFER_STATUS_LABEL, QUOTE_KIND_LABEL, STEP_TOTAL_LABEL, computeOfferTotals, defaultOfferSteps, packageLines,
-  parseOfferInput, renderOfferText, type Currency, type OfferAction, type OfferContext, type OfferStatus,
+  CURRENCIES, CURRENCY_SYMBOL, OFFER_STATUS_LABEL, QUOTE_KIND_LABEL, QUOTE_TO_LINE, STEP_TOTAL_LABEL, computeOfferTotals, defaultOfferSteps, packageLines,
+  parseOfferInput, renderOfferText, suggestSale, type Currency, type OfferAction, type OfferContext, type OfferStatus,
 } from '@shared/offer'
 import { ApiError, api } from '@/lib/api'
 import { useAsync } from '@/lib/useAsync'
@@ -28,6 +28,21 @@ const PILL: Record<OfferStatus, 'you' | 'agent' | 'ext' | 'done' | 'bad'> = {
   draft: 'you', pending_approval: 'you', approved: 'you', sent: 'ext', accepted: 'done', rejected: 'bad', superseded: 'agent',
 }
 
+/** Seçili maliyetlerden satış önerileri: aynı para birimindeki maliyet × (1 + müşteri marjı). Anahtar: "adım:satır". */
+function suggestions(quotes: CostQuote[], currency: Currency, marginPct: number | null | undefined): Map<string, number> {
+  const out = new Map<string, number>()
+  if (marginPct == null) return out
+  const cost = new Map<string, number>()
+  for (const q of quotes) {
+    const to = QUOTE_TO_LINE[q.kind]
+    if (!q.selected || q.amount == null || q.currency !== currency || !to) continue
+    const k = `${to.step}:${to.line}`
+    cost.set(k, (cost.get(k) ?? 0) + Number(q.amount))
+  }
+  for (const [k, c] of cost) out.set(k, suggestSale(c, Number(marginPct)))
+  return out
+}
+
 function initialDraft(d: ShipmentDetail, quotes: CostQuote[], from?: Offer): Draft {
   if (from) {
     return {
@@ -38,12 +53,14 @@ function initialDraft(d: ShipmentDetail, quotes: CostQuote[], from?: Offer): Dra
   const af = quotes.find((q) => q.selected && q.kind === 'airfreight')
   const dob = quotes.find((q) => q.selected && q.kind === 'dob')
   const kg = af?.chargeable_kg ?? (d.weight.chargeable_kg || null)
+  const sug = suggestions(quotes, 'USD', d.shipment.customer?.margin_pct)
   const label = af ? `Airfreight${kg ? ` (${Number(kg)}kg)` : ''}${af.carrier ? ` (${af.carrier})` : ''}` : 'Airfreight'
   return {
     currency: 'USD', language: 'tr', addressee: '', intro: '', valid_until: '', revision_reason: '',
-    steps: defaultOfferSteps(d.shipment.delivery_mode === 'vessel', label).map((s) => ({
+    steps: defaultOfferSteps(d.shipment.delivery_mode === 'vessel', label, d.shipment.cargo_type === 'dg').map((s) => ({
       key: s.key, title: s.title, transit: (s.key === 'af' ? af?.transit_time : dob?.transit_time) ?? '',
-      lines: s.lines.map((l) => ({ label: l.label, amount: '', at_cost: l.at_cost })),
+      // Müşteri marjı tanımlıysa satış tutarları öneriyle dolu gelir; DG satırı araya girdiği için sıra kalıptaki sıradır.
+      lines: s.lines.map((l, i) => ({ label: l.label, amount: String(sug.get(`${s.key}:${i}`) ?? ''), at_cost: l.at_cost })),
     })),
   }
 }
@@ -67,6 +84,9 @@ function Editor({ detail, quotes, from, editing, needReason, onDone, onCancel }:
   const sameCur = selected.length > 0 && selected.every((q) => q.currency === d.currency)
   const cost = selected.reduce((a, q) => a + Number(q.amount), 0)
   const reasonMissing = needReason && !editing && !d.revision_reason.trim()
+  const margin = detail.shipment.customer?.margin_pct ?? null
+  const sug = useMemo(() => suggestions(quotes, d.currency, margin), [quotes, d.currency, margin])
+  const applySuggestions = () => set({ steps: d.steps.map((s) => ({ ...s, lines: s.lines.map((l, i) => (sug.has(`${s.key}:${i}`) && !l.at_cost ? { ...l, amount: String(sug.get(`${s.key}:${i}`)) } : l)) })) })
 
   async function save() {
     if (!parsed.ok) return
@@ -159,7 +179,13 @@ function Editor({ detail, quotes, from, editing, needReason, onDone, onCancel }:
               {sameCur && totals && (<><dt className="text-ink-2">Seçili maliyet</dt><dd className="m-0">{money(cost, d.currency)}</dd>
                 <dt className="text-ink-2">Fark</dt><dd className={`m-0 font-bold ${totals.total - cost < 0 ? 'text-bad' : 'text-ok'}`}>{money(Math.round((totals.total - cost) * 100) / 100, d.currency)}</dd></>)}
             </dl>
-            <span className="hint">{selected.length > 0 && !sameCur ? 'Maliyetler teklifle aynı para biriminde değil; kur tanımlı olmadığı için fark hesaplanmadı.' : 'Satış tutarlarını siz girersiniz; toplamları sistem hesaplar.'}</span>
+            {detail.shipment.customer && (margin == null
+              ? <span className="hint">Bu müşteri için kâr marjı tanımlı değil; Taraflar sayfasından tanımlarsanız satış tutarları önerilir.</span>
+              : (<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-2">
+                  <span className="text-[13px]">{detail.shipment.customer.name} marjı: <strong>%{String(margin).replace('.', ',')}</strong>{sug.size === 0 ? ' · önerilecek maliyet yok' : ''}</span>
+                  {sug.size > 0 && <Button variant="secondary" onClick={applySuggestions}>Öneriyi uygula</Button>}
+                </div>))}
+            <span className="hint">{selected.length > 0 && !sameCur ? 'Maliyetler teklifle aynı para biriminde değil; kur tanımlı olmadığı için fark hesaplanmadı.' : 'Öneri yalnız başlangıçtır; özel durumlarda tutarı elle değiştirin. Toplamları sistem hesaplar.'}</span>
           </div>
         </Card>
         <Card>

@@ -126,6 +126,14 @@ function posNum(v: unknown, label: string, errors: string[], max: number): numbe
   return n
 }
 
+/** Sıfır veya pozitif sayı, ya da null. */
+function posNumOrZero(v: unknown, label: string, errors: string[], max: number): number | null {
+  if (v == null || v === '') return null
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v.replace(',', '.')) : NaN
+  if (!Number.isFinite(n) || n < 0 || n > max) { errors.push(`${label}: 0 ile ${max} arasında bir sayı olmalı`); return null }
+  return n
+}
+
 function date(v: unknown, label: string, errors: string[]): string | null {
   const s = str(v, 10)
   if (s == null) return null
@@ -288,13 +296,20 @@ export function infoChecklist(p: Pick<ShipmentPayload, 'shipment' | 'pickups' | 
 }
 
 /** Yeni talebin başlangıç aşaması ve "sıradaki adım" metni. */
-export function initialState(checks: InfoCheck[], cargoType: CargoType): { stage: Stage; waiting_on: 'you'; next_step: string } {
+/**
+ * Yeni / düzenlenen talebin başlangıç durumu.
+ * Tehlikeli madde (karar 18.12): önce müşteriden MSDS istenir; MSDS gelince tehlikeli madde olarak maliyet sorulur,
+ * karşı acenta özel paketleme / taşıma koşullarını ve fiyatını bildirir.
+ */
+export function initialState(checks: InfoCheck[], cargoType: CargoType, msdsReceived = false): { stage: Stage; waiting_on: 'you' | 'external'; next_step: string } {
   const missing = checks.filter((c) => !c.ok)
   if (missing.length > 0) {
     return { stage: 'talep', waiting_on: 'you', next_step: `Eksik bilgi: ${missing.map((m) => m.label.toLowerCase()).join(', ')}` }
   }
   if (cargoType === 'dg') {
-    return { stage: 'talep', waiting_on: 'you', next_step: 'Tehlikeli madde: MSDS isteyin ve uzman onayı alın' }
+    return msdsReceived
+      ? { stage: 'maliyet', waiting_on: 'you', next_step: 'MSDS ile tehlikeli madde olarak maliyet sorun; özel paketleme ve taşıma koşullarını isteyin' }
+      : { stage: 'talep', waiting_on: 'you', next_step: 'Tehlikeli madde: müşteriden MSDS isteyin; gelince Belgeler sekmesinde işaretleyin' }
   }
   return { stage: 'maliyet', waiting_on: 'you', next_step: 'Acentalara maliyet sorgusu gönderin' }
 }
@@ -312,6 +327,8 @@ export type PartyInput = {
   consignee_block: string | null
   notes: string | null
   is_active: boolean
+  /** Müşteri için varsayılan kâr marjı (%). */
+  margin_pct: number | null
 }
 
 export function parsePartyInput(body: unknown): ValidationResult<PartyInput> {
@@ -333,11 +350,12 @@ export function parsePartyInput(body: unknown): ValidationResult<PartyInput> {
   for (const c of contacts) {
     if (c.email != null && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.email)) errors.push(`Geçersiz e-posta: ${c.email}`)
   }
+  const margin_pct = posNumOrZero(o.margin_pct, 'Kâr marjı', errors, 500)
   if (errors.length > 0 || name == null) return { ok: false, value: null, errors }
   return {
     ok: true,
     value: {
-      name, roles,
+      name, roles, margin_pct,
       country: str(o.country, 80), city: str(o.city, 80), coverage: str(o.coverage, 200),
       language: oneOf(o.language, ['tr', 'en'] as const) ?? 'en',
       contacts,

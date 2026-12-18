@@ -113,12 +113,14 @@ export const STEP_TITLE = { af: 'STEP 1: Airfreight Charges', dob: 'STEP 2: Dest
 export const STEP_TOTAL_LABEL = { af: 'Total A/F Charges', dob: 'Total DOB Charges' } as const
 
 /** SOP'deki teklif kalıbının boş satırları. Yalnız havalimanı teslimde Step 2 yoktur. */
-export function defaultOfferSteps(withDob: boolean, airfreightLabel = 'Airfreight'): OfferStepInput[] {
+export function defaultOfferSteps(withDob: boolean, airfreightLabel = 'Airfreight', dg = false): OfferStepInput[] {
   const af: OfferStepInput = {
     key: 'af', title: STEP_TITLE.af, transit: null,
     lines: [
       { label: airfreightLabel, amount: null, at_cost: false },
       { label: 'EXW Charges (Pick-up, handling, documentation etc.)', amount: null, at_cost: false },
+      // Tehlikeli madde: karşı acentanın bildirdiği özel paketleme / taşıma bedeli
+      ...(dg ? [{ label: 'DG Handling & Special Packing', amount: null, at_cost: false }] : []),
       { label: 'Magnetic Inspection', amount: null, at_cost: true },
       { label: 'Miscellaneous Charges', amount: null, at_cost: true },
     ],
@@ -269,12 +271,26 @@ export function renderCostRequest(kind: QuoteKind, c: RequestContext): { subject
       'Dear Sir/Madam,', '',
       `Could you please provide me with the best airfreight cost for shipping the materials listed below to ${c.dest_airport ?? 'Destination Airport'} by air?`,
       'When is the earliest possible pickup from the given address?', 'When is the earliest available flight?', '',
+      ...(c.cargo_type === 'dg' ? ['This is a DANGEROUS GOODS shipment; MSDS is attached.', 'Please advise the special packing / handling requirements, any restrictions on the flight, and all DG surcharges.', ''] : []),
       'Details;', `Packing details: ${pkg}`, `Shipment type: ${type}`,
       `Pick up address: ${c.pickup_lines.length ? c.pickup_lines.join(' / ') : '…'}`,
       ...(c.ready_line ? [`Cargo readiness: ${c.ready_line}`] : []),
       ...(c.deadline || c.vessel_eta ? [`Deadline: ${dmy(c.deadline ?? c.vessel_eta)}`] : []), '', 'Best regards,',
     ].join('\n'),
   }
+}
+
+/**
+ * Satış önerisi (karar 18.12): maliyet × (1 + müşteri marjı), yukarı tam birime yuvarlanır.
+ * Yalnız öneridir; kullanıcı özel durumlarda elle değiştirir.
+ */
+export function suggestSale(cost: number, marginPct: number): number {
+  return Math.ceil(Math.round(cost * (100 + marginPct)) / 100 - 1e-9)
+}
+
+/** Seçili maliyet türü → teklif kalıbındaki satır (adım, satır sırası). */
+export const QUOTE_TO_LINE: Partial<Record<QuoteKind, { step: 'af' | 'dob'; line: number }>> = {
+  airfreight: { step: 'af', line: 0 }, pickup: { step: 'af', line: 1 }, customs: { step: 'dob', line: 0 }, dob: { step: 'dob', line: 1 },
 }
 
 /** Hangi durumdan hangi işlemle hangi duruma geçilir. Listede olmayan geçiş reddedilir. */
