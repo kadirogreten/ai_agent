@@ -1,0 +1,25 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #F5F6F8; --surface: #FFFFFF; --subtle: #F9FAFB; --border: #E3E6EB; --border-strong: #CDD2DA;
+  --ink: #0B1220; --text-2: #475467; --text-3: #5F6B7A;
+  --brand: #1F4FD8; --brand-hover: #1A43B8; --brand-50: #EEF3FF; --brand-100: #DCE6FF;
+  --warn: #B54708; --warn-bg: #FFF6E5; --warn-border: #F5D29A;
+  --ok: #067647; --ok-bg: #ECFDF3; --bad: #B42318; --bad-bg: #FEF3F2; --neutral-bg: #F2F4F7;
+}
+
+html, body, #root { height: 100%; }
+body { margin: 0; font-family: Inter, system-ui, sans-serif; background: var(--bg); color: var(--ink); font-feature-settings: "tnum" 1; }
+
+@layer components {
+  .field { @apply min-h-[40px] w-full rounded-lg border border-line-strong bg-surface px-3 text-sm text-ink outline-none; }
+  .field:focus-visible { @apply border-brand ring-2 ring-brand-100; }
+  .field[aria-invalid="true"] { @apply border-bad; }
+  .label { @apply text-[13px] font-semibold text-ink; }
+  .hint { @apply text-xs text-ink-3; }
+}
+
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

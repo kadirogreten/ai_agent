@@ -26,6 +26,10 @@ import a2aRoutes, {
 import v1Routes from './routes/v1.js'
 import publicApiRoutes from './routes/publicApi.js'
 import usageRoutes from './routes/usage.js'
+import logisticsRoutes from './routes/logistics.js'
+import authRoutes from './routes/auth.js'
+import logisticsCommercialRoutes from './routes/logisticsCommercial.js'
+import logisticsOpsRoutes from './routes/logisticsOps.js'
 
 fileURLToPath(import.meta.url)
 
@@ -52,6 +56,10 @@ app.use('/api/a2a', a2aRoutes)
 app.use('/api/v1', v1Routes)
 app.use('/api/public-api', publicApiRoutes)
 app.use('/api/usage', usageRoutes)
+app.use('/api/logistics', logisticsRoutes)
+app.use('/api/logistics', logisticsCommercialRoutes)
+app.use('/api/logistics', logisticsOpsRoutes)
+app.use('/api/auth', authRoutes)
 
 // D4b — A2A discovery (nginx /.well-known/ → bu process)
 app.get('/.well-known/agent-card.json', wellKnownAgentCard)

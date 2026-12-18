@@ -1,0 +1,340 @@
+/**
+ * /api/logistics — Lojistik (ship spares) uygulamasının API'si. Faz 1. Düz PostgreSQL.
+ *
+ * Kimlik: /api/auth/login'den alınan token (Authorization: Bearer).
+ * Erişim: her sorgu kullanıcının organizasyonuyla (org_id) süzülür; org_id her zaman token'daki kullanıcıdan gelir,
+ * istek gövdesinden asla okunmaz. Tüm sorgular parametrelidir.
+ */
+import { Router, type Request, type Response } from 'express'
+import { pgCode, query, queryOne } from '../lib/db.js'
+import { HttpError, requireUser, type AuthedUser } from '../lib/requireUser.js'
+import { assumedDimsFor, chargeableWeight, type PackageInput } from '../lib/logistics/calc.js'
+import {
+  STAGES, UUID_RE, infoChecklist, initialState, parsePartyInput, parseShipmentPayload,
+  type PackageRow, type PickupInput, type ShipmentInput,
+} from '../lib/logistics/shipment.js'
+
+const router = Router()
+
+type Handler = (ctx: { user: AuthedUser; req: Request; res: Response }) => Promise<unknown>
+
+/** Ortak sarmalayıcı: kimlik doğrular, hataları tek biçimde döner, iç hata ayrıntısını sızdırmaz. */
+export function handle(fn: Handler) {
+  return async (req: Request, res: Response) => {
+    try {
+      const user = await requireUser(req)
+      const out = await fn({ user, req, res })
+      if (!res.headersSent) res.json(out ?? { ok: true })
+    } catch (e) {
+      if (e instanceof HttpError) {
+        res.status(e.status).json({ error: e.message, details: e.details })
+        return
+      }
+      console.error('[logistics]', req.method, req.path, e instanceof Error ? e.message : e)
+      res.status(500).json({ error: 'Beklenmeyen bir hata oluştu' })
+    }
+  }
+}
+
+export function idParam(req: Request, name = 'id'): string {
+  const v = req.params[name]
+  if (!UUID_RE.test(v ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  return v
+}
+
+type Row = Record<string, unknown>
+
+const LIST_SQL = `
+  SELECT s.id, s.reference, s.vessel_name, s.service_type, s.delivery_mode, s.origin_country, s.dest_port, s.dest_airport,
+         s.vessel_eta, s.deadline, s.stage, s.waiting_on, s.blocked, s.next_step, s.created_at, s.updated_at, s.closed_at,
+         CASE WHEN c.id IS NULL THEN NULL ELSE json_build_object('id', c.id, 'name', c.name) END AS customer
+    FROM lg_shipments s
+    LEFT JOIN lg_parties c ON c.id = s.customer_party_id`
+const OPEN = `s.stage NOT IN ('kapandi','iptal')`
+/** Önce sizi bekleyenler, sonra son tarihi en yakın olan. */
+const LIST_ORDER = `ORDER BY (s.waiting_on = 'you' AND NOT s.blocked) DESC, COALESCE(s.deadline, s.vessel_eta) ASC NULLS LAST, s.updated_at DESC`
+
+// ── Pano ─────────────────────────────────────────────────────────────────────
+router.get('/dashboard', handle(async ({ user }) => {
+  const [counts, waiting, progress] = await Promise.all([
+    queryOne<Row>(`
+      SELECT count(*) FILTER (WHERE ${OPEN} AND s.waiting_on = 'you' AND NOT s.blocked)::int      AS you,
+             count(*) FILTER (WHERE ${OPEN} AND s.waiting_on = 'agent' AND NOT s.blocked)::int    AS agent,
+             count(*) FILTER (WHERE ${OPEN} AND s.waiting_on = 'external' AND NOT s.blocked)::int AS external,
+             count(*) FILTER (WHERE ${OPEN} AND s.blocked)::int                                    AS blocked,
+             count(*) FILTER (WHERE s.stage = 'kapandi' AND s.closed_at >= now() - interval '7 days')::int AS closed_this_week
+        FROM lg_shipments s WHERE s.org_id = $1`, [user.orgId]),
+    query<Row>(`${LIST_SQL} WHERE s.org_id = $1 AND ${OPEN} AND s.waiting_on = 'you' AND NOT s.blocked ${LIST_ORDER} LIMIT 10`, [user.orgId]),
+    query<Row>(`${LIST_SQL} WHERE s.org_id = $1 AND ${OPEN} AND (s.waiting_on <> 'you' OR s.blocked) ${LIST_ORDER} LIMIT 10`, [user.orgId]),
+  ])
+  return { counts, waiting_on_you: waiting, in_progress: progress }
+}))
+
+// ── Talepler ─────────────────────────────────────────────────────────────────
+router.get('/shipments', handle(async ({ user, req }) => {
+  const scope = typeof req.query.scope === 'string' ? req.query.scope : 'open'
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : ''
+  const where = ['s.org_id = $1']
+  const params: unknown[] = [user.orgId]
+  if (scope === 'open') where.push(OPEN)
+  else if (scope === 'you') where.push(OPEN, `s.waiting_on = 'you'`, 'NOT s.blocked')
+  else if (scope === 'closed') where.push(`s.stage IN ('kapandi','iptal')`)
+  else if (scope !== 'all') throw new HttpError(400, 'Geçersiz filtre')
+  if (q) {
+    // LIKE joker karakterlerini etkisizleştir; değer parametre olarak gider
+    params.push(`%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`)
+    where.push(`(s.reference ILIKE $${params.length} OR s.vessel_name ILIKE $${params.length} OR c.name ILIKE $${params.length})`)
+  }
+  return { shipments: await query<Row>(`${LIST_SQL} WHERE ${where.join(' AND ')} ${LIST_ORDER} LIMIT 300`, params) }
+}))
+
+/** Doğrulama + SOP kontrolü + ücrete esas ağırlık: kaydetmeden önizleme. */
+router.post('/shipments/preview', handle(async ({ req }) => {
+  const parsed = parseShipmentPayload(req.body)
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  const checks = infoChecklist(parsed.value)
+  return {
+    checklist: checks,
+    weight: chargeableWeight(parsed.value.packages as PackageInput[]),
+    initial: initialState(checks, parsed.value.shipment.cargo_type),
+  }
+}))
+
+router.post('/shipments', handle(async ({ user, req, res }) => {
+  const parsed = parseShipmentPayload(req.body)
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  const { shipment, pickups, packages, items } = parsed.value
+  const checks = infoChecklist(parsed.value)
+  const init = initialState(checks, shipment.cargo_type)
+  let id: string
+  try {
+    const r = await queryOne<{ id: string }>('SELECT lg_create_shipment($1, $2, $3::jsonb) AS id',
+      [user.orgId, user.userId, JSON.stringify({ shipment: { ...shipment, ...init }, pickups, packages, items })])
+    id = r!.id
+  } catch (e) {
+    const code = pgCode(e)
+    if (code === '23505') throw new HttpError(409, 'Bu referansla bir iş zaten var')
+    if (code === 'P0002') throw new HttpError(400, 'Müşteri bulunamadı')
+    throw e
+  }
+  const row = await queryOne<Row>('SELECT id, reference, stage, waiting_on, next_step FROM lg_shipments WHERE id = $1 AND org_id = $2', [id, user.orgId])
+  res.status(201).json({ shipment: row, checklist: checks })
+}))
+
+async function loadShipment(orgId: string, id: string) {
+  const shipment = await queryOne<Row>(`
+    SELECT s.*, CASE WHEN c.id IS NULL THEN NULL ELSE json_build_object('id', c.id, 'name', c.name) END AS customer
+      FROM lg_shipments s LEFT JOIN lg_parties c ON c.id = s.customer_party_id
+     WHERE s.id = $1 AND s.org_id = $2`, [id, orgId])
+  if (!shipment) throw new HttpError(404, 'İş bulunamadı')
+  const [pickups, packages, items] = await Promise.all([
+    query<Row>('SELECT * FROM lg_pickups WHERE shipment_id = $1 ORDER BY seq', [id]),
+    query<Row>('SELECT * FROM lg_packages WHERE shipment_id = $1 ORDER BY seq', [id]),
+    query<Row>('SELECT * FROM lg_items WHERE shipment_id = $1 ORDER BY seq', [id]),
+  ])
+  const pk: PackageRow[] = packages.map((p) => ({
+    quantity: (p.quantity as number) ?? 1,
+    length_cm: (p.length_cm as number) ?? null, width_cm: (p.width_cm as number) ?? null, height_cm: (p.height_cm as number) ?? null,
+    weight_kg: (p.weight_kg as number) ?? null, packaging: (p.packaging as string) ?? null,
+    stackable: p.stackable !== false, dims_assumed: p.dims_assumed === true, pickup_index: null,
+  }))
+  const checklist = infoChecklist({
+    shipment: shipment as unknown as ShipmentInput,
+    pickups: pickups as unknown as PickupInput[],
+    packages: pk,
+  })
+  const weight = chargeableWeight(packages.map((p, i) => ({ ...pk[i], actual_weight_kg: (p.actual_weight_kg as number) ?? null })))
+  return { shipment, pickups, packages, items, checklist, weight }
+}
+
+router.get('/shipments/:id', handle(async ({ user, req }) => loadShipment(user.orgId, idParam(req))))
+
+/** Güncellenebilir metin kolonları. Kolon adları yalnız bu sabit listeden gelir (SQL'e kullanıcı girdisi karışmaz). */
+const PATCH_TEXT = ['customer_ref', 'vessel_name', 'vessel_imo', 'dest_port', 'dest_airport', 'dest_country', 'origin_country',
+  'consignee_block', 'billing_address', 'notes', 'next_step'] as const
+const PATCH_DATE = ['vessel_eta', 'deadline'] as const
+
+router.patch('/shipments/:id', handle(async ({ user, req }) => {
+  const id = idParam(req)
+  const body = (req.body ?? {}) as Row
+  const patch: Record<string, unknown> = {}
+  const errors: string[] = []
+  for (const k of PATCH_TEXT) {
+    if (!(k in body)) continue
+    const v = body[k]
+    if (v === null || v === '') patch[k] = null
+    else if (typeof v !== 'string') errors.push(`${k}: metin olmalı`)
+    else patch[k] = v.trim().slice(0, 4000) || null
+  }
+  for (const k of PATCH_DATE) {
+    if (!(k in body)) continue
+    const v = body[k]
+    if (v === null || v === '') patch[k] = null
+    else if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) errors.push(`${k}: tarih biçimi YYYY-AA-GG`)
+    else patch[k] = v
+  }
+  if ('stage' in body) {
+    if (typeof body.stage !== 'string' || !(STAGES as readonly string[]).includes(body.stage)) errors.push('Aşama geçersiz')
+    else {
+      patch.stage = body.stage
+      if (body.stage === 'kapandi' || body.stage === 'iptal') { patch.closed_at = new Date().toISOString(); patch.waiting_on = 'none' }
+      else patch.closed_at = null
+    }
+  }
+  if ('waiting_on' in body && !('waiting_on' in patch)) {
+    if (!['you', 'agent', 'external', 'none'].includes(body.waiting_on as string)) errors.push('Bekleme durumu geçersiz')
+    else patch.waiting_on = body.waiting_on
+  }
+  if ('cargo_type' in body) {
+    if (!['general', 'dg', 'unknown'].includes(body.cargo_type as string)) errors.push('Kargo türü geçersiz')
+    else patch.cargo_type = body.cargo_type
+  }
+  if ('blocked' in body) {
+    if (typeof body.blocked !== 'boolean') errors.push('blocked: true/false olmalı')
+    else patch.blocked = body.blocked
+  }
+  if (errors.length) throw new HttpError(400, 'Girdi geçersiz', errors)
+  const cols = Object.keys(patch)
+  if (cols.length === 0) throw new HttpError(400, 'Güncellenecek alan yok')
+
+  const sets = cols.map((c, i) => `${c} = $${i + 3}`).join(', ')
+  const upd = await queryOne<{ id: string }>(`UPDATE lg_shipments SET ${sets} WHERE id = $1 AND org_id = $2 RETURNING id`,
+    [id, user.orgId, ...cols.map((c) => patch[c])])
+  if (!upd) throw new HttpError(404, 'İş bulunamadı')
+  return loadShipment(user.orgId, id)
+}))
+
+/** Talebi düzenle: form alanları + toplama + paketler baştan yazılır. Referans ve kalemler korunur. */
+router.put('/shipments/:id', handle(async ({ user, req }) => {
+  const id = idParam(req)
+  const parsed = parseShipmentPayload(req.body)
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  const cur = await queryOne<{ stage: string }>('SELECT stage FROM lg_shipments WHERE id = $1 AND org_id = $2', [id, user.orgId])
+  if (!cur) throw new HttpError(404, 'İş bulunamadı')
+  if (cur.stage === 'kapandi' || cur.stage === 'iptal') throw new HttpError(409, 'Kapanmış veya iptal edilmiş iş düzenlenemez')
+  const { shipment, pickups, packages } = parsed.value
+  // Referans ve kaynak değişmez. Aşama yalnız iş henüz Talep/Maliyet'teyken eksik bilgiye göre yeniden belirlenir.
+  const { reference: _ref, source: _src, raw_request: _raw, ...fields } = shipment as ShipmentInput & Row
+  const early = cur.stage === 'talep' || cur.stage === 'maliyet'
+  const state = early ? initialState(infoChecklist(parsed.value), shipment.cargo_type) : {}
+  try {
+    await queryOne('SELECT lg_update_shipment($1, $2, $3::jsonb)', [user.orgId, id, JSON.stringify({ shipment: { ...fields, ...state }, pickups, packages })])
+  } catch (e) {
+    const code = pgCode(e)
+    if (code === 'P0002') throw new HttpError(400, 'Müşteri bulunamadı')
+    if (code === 'P0001') throw new HttpError(404, 'İş bulunamadı')
+    throw e
+  }
+  return loadShipment(user.orgId, id)
+}))
+
+/** Kalıcı silme: toplama, paket ve kalem satırları da silinir (ON DELETE CASCADE). Geri alınamaz. */
+router.delete('/shipments/:id', handle(async ({ user, req }) => {
+  const id = idParam(req)
+  const row = await queryOne<{ reference: string }>('DELETE FROM lg_shipments WHERE id = $1 AND org_id = $2 RETURNING reference', [id, user.orgId])
+  if (!row) throw new HttpError(404, 'İş bulunamadı')
+  console.log('[logistics] iş silindi', row.reference, 'kullanıcı', user.userId)
+  return { deleted: true, reference: row.reference }
+}))
+
+// ── Hesap ────────────────────────────────────────────────────────────────────
+router.post('/calc/chargeable-weight', handle(async ({ req }) => {
+  const parsed = parseShipmentPayload({ packages: (req.body as Row | null)?.packages })
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  return { weight: chargeableWeight(parsed.value.packages as PackageInput[]) }
+}))
+
+router.get('/calc/assumed-dims', handle(async ({ req }) => {
+  const w = Number(req.query.weight_kg)
+  if (!Number.isFinite(w) || w <= 0) throw new HttpError(400, 'weight_kg pozitif bir sayı olmalı')
+  return { dims: assumedDimsFor(w) }
+}))
+
+// ── Liman–havalimanı rehberi ────────────────────────────────────────────────
+router.get('/port-airports', handle(async ({ user }) => ({
+  port_airports: await query<Row>('SELECT * FROM lg_port_airports WHERE org_id IS NULL OR org_id = $1 ORDER BY lower(port_name), org_id NULLS LAST', [user.orgId]),
+})))
+
+router.get('/port-airports/suggest', handle(async ({ user, req }) => {
+  const port = typeof req.query.port === 'string' ? req.query.port.trim().slice(0, 80) : ''
+  if (port.length < 2) return { suggestion: null }
+  // "Dakar, Senegal" → "dakar". Organizasyonun kendi satırı platform satırının önüne geçer.
+  const key = port.split(',')[0].trim().toLowerCase()
+  const hit = await queryOne<Row>(`
+    SELECT port_name, country, airports, reason FROM lg_port_airports
+     WHERE (org_id IS NULL OR org_id = $1) AND lower(btrim(port_name)) = $2
+     ORDER BY org_id NULLS LAST LIMIT 1`, [user.orgId, key])
+  return { suggestion: hit }
+}))
+
+router.post('/port-airports', handle(async ({ user, req, res }) => {
+  const b = (req.body ?? {}) as Row
+  const port_name = typeof b.port_name === 'string' ? b.port_name.trim().slice(0, 120) : ''
+  const airports = Array.isArray(b.airports)
+    ? [...new Set(b.airports.filter((a): a is string => typeof a === 'string').map((a) => a.trim().toUpperCase()).filter((a) => /^[A-Z]{3}$/.test(a)))]
+    : []
+  const errors: string[] = []
+  if (!port_name) errors.push('Liman adı zorunlu')
+  if (airports.length === 0) errors.push('En az bir havalimanı kodu girin (3 harf, ör. AMS)')
+  if (errors.length) throw new HttpError(400, 'Girdi geçersiz', errors)
+  const txt = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) || null : null)
+  try {
+    const row = await queryOne<Row>(
+      'INSERT INTO lg_port_airports (org_id, port_name, country, airports, reason) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [user.orgId, port_name, txt(b.country, 80), airports, txt(b.reason, 600)])
+    res.status(201).json({ port_airport: row })
+  } catch (e) {
+    if (pgCode(e) === '23505') throw new HttpError(409, 'Bu liman için kaydınız zaten var')
+    throw e
+  }
+}))
+
+// ── Taraflar ─────────────────────────────────────────────────────────────────
+router.get('/parties', handle(async ({ user, req }) => {
+  const role = typeof req.query.role === 'string' ? req.query.role : null
+  const parties = role
+    ? await query<Row>('SELECT * FROM lg_parties WHERE org_id = $1 AND roles @> ARRAY[$2]::text[] ORDER BY lower(name) LIMIT 1000', [user.orgId, role])
+    : await query<Row>('SELECT * FROM lg_parties WHERE org_id = $1 ORDER BY lower(name) LIMIT 1000', [user.orgId])
+  return { parties }
+}))
+
+const PARTY_COLS = ['name', 'roles', 'country', 'city', 'coverage', 'language', 'contacts', 'consignee_block', 'notes', 'is_active'] as const
+
+function partyParams(v: Record<string, unknown>): unknown[] {
+  return PARTY_COLS.map((c) => (c === 'contacts' ? JSON.stringify(v[c]) : v[c]))
+}
+
+router.post('/parties', handle(async ({ user, req, res }) => {
+  const parsed = parsePartyInput(req.body)
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  try {
+    const row = await queryOne<Row>(
+      `INSERT INTO lg_parties (org_id, ${PARTY_COLS.join(', ')})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11) RETURNING *`,
+      [user.orgId, ...partyParams(parsed.value)])
+    res.status(201).json({ party: row })
+  } catch (e) {
+    if (pgCode(e) === '23505') throw new HttpError(409, 'Bu adla bir taraf zaten var')
+    throw e
+  }
+}))
+
+router.put('/parties/:id', handle(async ({ user, req }) => {
+  const id = idParam(req)
+  const parsed = parsePartyInput(req.body)
+  if (!parsed.ok) throw new HttpError(400, 'Girdi geçersiz', parsed.errors)
+  try {
+    const row = await queryOne<Row>(
+      `UPDATE lg_parties SET name = $3, roles = $4, country = $5, city = $6, coverage = $7, language = $8,
+              contacts = $9::jsonb, consignee_block = $10, notes = $11, is_active = $12
+        WHERE id = $1 AND org_id = $2 RETURNING *`,
+      [id, user.orgId, ...partyParams(parsed.value)])
+    if (!row) throw new HttpError(404, 'Taraf bulunamadı')
+    return { party: row }
+  } catch (e) {
+    if (pgCode(e) === '23505') throw new HttpError(409, 'Bu adla bir taraf zaten var')
+    throw e
+  }
+}))
+
+export default router

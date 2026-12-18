@@ -1,0 +1,24 @@
+# Yerel geliştirme için Postgres. Canlıda DATABASE_URL ile kendi sunucunuza bağlanılır.
+#   docker compose up -d db
+# Port 5433: makinede başka bir Postgres 5432'yi kullanıyor olabilir.
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agentarmy
+      POSTGRES_PASSWORD: agentarmy   # yalnız yerel geliştirme; canlıda kullanmayın
+      POSTGRES_DB: agentarmy
+      TZ: Europe/Istanbul
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - agentarmy_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentarmy -d agentarmy"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  agentarmy_pgdata:

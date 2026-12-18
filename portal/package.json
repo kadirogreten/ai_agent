@@ -17,7 +17,9 @@
     "operation:loop": "tsx api/lib/operationLoopTickLoop.ts",
     "evals": "tsx ../scripts/run-evals.ts --mode=fake",
     "evals:live": "tsx ../scripts/run-evals.ts --mode=live",
-    "test": "vitest run"
+    "test": "vitest run",
+    "db:migrate": "tsx api/lib/migrate.ts",
+    "db:create-user": "tsx api/lib/createUser.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",
@@ -31,6 +33,7 @@
     "express": "^4.21.2",
     "framer-motion": "^12.38.0",
     "lucide-react": "^0.511.0",
+    "pg": "^8.13.1",
     "react": "^18.3.1",
     "react-chartjs-2": "^5.3.1",
     "react-dom": "^18.3.1",
@@ -45,6 +48,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^4.17.21",
     "@types/node": "^22.15.30",
+    "@types/pg": "^8.11.10",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vercel/node": "^5.3.6",
