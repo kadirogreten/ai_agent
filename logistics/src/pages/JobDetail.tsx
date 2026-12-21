@@ -8,6 +8,8 @@ import JobCosts from './JobCosts'
 import JobOffer from './JobOffer'
 import JobOps from './JobOps'
 import JobDocs from './JobDocs'
+import JobThreads from './JobThreads'
+import ModaltransPanel from './ModaltransPanel'
 import { dueLabel, fmtDate, fmtKg, routeLabel, serviceLabel, stageIndex, statusOf } from '@/lib/format'
 
 function KV({ rows }: { rows: [string, React.ReactNode][] }) {
@@ -23,7 +25,7 @@ export default function JobDetail() {
   const { id = '' } = useParams()
   const nav = useNavigate()
   const [sp, setSp] = useSearchParams()
-  const TABS = ['ozet', 'maliyet', 'teklif', 'operasyon', 'belgeler'] as const
+  const TABS = ['ozet', 'maliyet', 'teklif', 'operasyon', 'belgeler', 'yazismalar'] as const
   const tab = TABS.find((t) => t === sp.get('sekme')) ?? 'ozet'
   const d = useAsync(() => api.shipment(id), [id])
   const [confirming, setConfirming] = useState(false)
@@ -88,7 +90,7 @@ export default function JobDetail() {
       <Card pad="px-4 py-3.5"><StageBar current={stageIndex(s.stage)} /></Card>
 
       <div role="tablist" aria-label="İş bölümleri" className="flex gap-1 overflow-x-auto border-b border-line">
-        {([['ozet', 'Özet'], ['maliyet', 'Maliyet'], ['teklif', 'Teklif'], ['operasyon', 'Operasyon'], ['belgeler', 'Belgeler']] as const).map(([k, label]) => (
+        {([['ozet', 'Özet'], ['maliyet', 'Maliyet'], ['teklif', 'Teklif'], ['operasyon', 'Operasyon'], ['belgeler', 'Belgeler'], ['yazismalar', 'Yazışmalar']] as const).map(([k, label]) => (
           <button key={k} type="button" role="tab" id={`tab-${k}`} aria-selected={tab === k} aria-controls="tab-panel"
             onClick={() => setSp(k === 'ozet' ? {} : { sekme: k }, { replace: true })}
             className={`-mb-px min-h-[42px] flex-none border-b-2 px-4 text-sm font-semibold ${tab === k ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'}`}>{label}</button>
@@ -99,6 +101,7 @@ export default function JobDetail() {
       {tab === 'teklif' && <JobOffer detail={d.data} onChanged={d.reload} />}
       {tab === 'operasyon' && <JobOps detail={d.data} onChanged={d.reload} />}
       {tab === 'belgeler' && <JobDocs detail={d.data} />}
+      {tab === 'yazismalar' && <JobThreads detail={d.data} />}
       {tab === 'ozet' && (
       <div className="flex flex-wrap items-start gap-6">
         <div className="flex min-w-0 flex-[999_1_520px] flex-col gap-5">
@@ -108,6 +111,7 @@ export default function JobDetail() {
               <span className="text-sm text-ink-2">{s.next_step ?? '—'}</span>
             </div>
           </Card>
+          <ModaltransPanel detail={d.data} onChanged={d.reload} />
 
           <Card>
             <div className="flex flex-col gap-3">

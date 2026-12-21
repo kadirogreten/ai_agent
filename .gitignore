@@ -7,3 +7,6 @@ node_modules/
 
 # Claude Code worktree internals (never commit)
 .claude/
+
+# Modaltrans otomasyonu: form dökümü kayıt yapısı içerebilir, depoya girmesin
+portal/automation/modaltrans/form-dump.json

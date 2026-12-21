@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy, Pencil, Plus, Trash2 } from 'lucide-react'
 import { CURRENCIES, CURRENCY_SYMBOL, QUOTE_KINDS, QUOTE_KIND_LABEL, type Currency, type QuoteKind, type QuoteStatus } from '@shared/offer'
 import { formatMoney } from '@shared/calc'
-import { ApiError, api } from '@/lib/api'
+import { ApiError, api, mailApi } from '@/lib/api'
 import { useAsync } from '@/lib/useAsync'
 import { fmtDate } from '@/lib/format'
 import type { CostQuote, ShipmentDetail } from '@/lib/types'
+import CostRequestCard from './CostRequestCard'
 import { Button, Card, EmptyState, ErrorState, Loading, SectionTitle, StatusPill } from '@/design/ui'
 
 type Draft = { party_id: string; kind: QuoteKind; status: QuoteStatus; currency: Currency; amount: string; rate_per_kg: string; chargeable_kg: string
@@ -157,6 +158,15 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
     setBusy(key); setError(null)
     try { await fn(); q.reload(); onChanged() } catch (e) { setError(e instanceof ApiError ? [e.message, ...e.details].join(' · ') : 'İşlem başarısız') } finally { setBusy(null) }
   }
+  // Forwarder yanıtındaki öneri formda dolu açılır; kullanıcı kontrol edip kaydedince maliyet kaydına yazılır.
+  const review = (x: CostQuote) => {
+    const g = x.reply?.suggestion
+    if (!g) return
+    const note = [g.notes, ...g.uncertain].filter(Boolean).join(' · ')
+    setForm({ quote: { ...x, amount: g.amount, currency: (g.currency ?? x.currency), rate_per_kg: g.rate_per_kg, chargeable_kg: g.chargeable_kg ?? x.chargeable_kg,
+      carrier: g.carrier, routing: g.routing, transit_time: g.transit_time, valid_until: g.valid_until, notes: note || null } })
+  }
+  const readReply = (x: CostQuote) => act(x.id, () => mailApi.readCost(x.reply!.message_id))
   const toggle = (x: CostQuote) => act(x.id, () => api.updateQuote(x.id, { ...x, selected: !x.selected }))
   const remove = (x: CostQuote) => { if (window.confirm(`${x.party.name} · ${QUOTE_KIND_LABEL[x.kind]} maliyet kaydı silinsin mi?`)) void act(x.id, () => api.deleteQuote(x.id)) }
 
@@ -166,6 +176,7 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
         <p className="m-0 max-w-2xl text-sm text-ink-2">Acentalardan istediğiniz ve aldığınız alış fiyatları. Teklife girecek olanları seçin; satış fiyatını Teklif sekmesinde siz belirlersiniz.</p>
         <Button onClick={() => setForm({})}><Plus size={16} aria-hidden /> Maliyet sor / ekle</Button>
       </div>
+      <CostRequestCard shipmentId={detail.shipment.id} onSent={() => { q.reload(); onChanged() }} />
       {error && <p role="alert" className="m-0 text-sm text-bad">{error}</p>}
       {q.status === 'error' && <ErrorState message={q.error.message} onRetry={q.reload} />}
       {q.status === 'loading' && !q.data ? <Loading />
@@ -192,13 +203,27 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                           {x.transit_time && <span className="block text-[13px]">Süre: {x.transit_time}</span>}
                           {x.valid_until && <span className="block text-[13px]">Geçerlilik: {fmtDate(x.valid_until)}</span>}
                           {x.notes && <span className="block text-[13px] text-ink-3">{x.notes}</span>}
+                          {x.status === 'requested' && x.reply && (
+                            <span className="mt-1.5 flex flex-col gap-1 rounded-lg border border-brand-100 bg-brand-50 px-3 py-2 text-[13px] text-ink">
+                              <span className="font-semibold">Yanıt geldi{x.reply.from_email ? ` · ${x.reply.from_email}` : ''}{x.reply.received_at ? ` · ${fmtDate(x.reply.received_at)}` : ''}</span>
+                              {x.reply.suggestion ? (
+                                x.reply.suggestion.declined ? <span>Forwarder fiyat veremeyeceğini yazmış görünüyor.</span>
+                                  : x.reply.suggestion.has_price ? <span>Okunan: <strong>{money(x.reply.suggestion.amount, x.reply.suggestion.currency ?? x.currency)}</strong>{x.reply.suggestion.amount_computed ? ' (hesaplandı)' : ''}{x.reply.suggestion.rate_per_kg != null ? ` · ${x.reply.suggestion.rate_per_kg}/kg` : ''}{x.reply.suggestion.carrier ? ` · ${x.reply.suggestion.carrier}` : ''}</span>
+                                  : <span>Mailde fiyat bulunamadı; maili açıp elle girin.</span>
+                              ) : <span className="text-ink-2">Fiyat henüz okunmadı.</span>}
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-5 py-3 text-right font-semibold">{money(x.amount, x.currency)}</td>
                         <td className="px-5 py-3"><StatusPill kind={STATUS[x.status].kind}>{STATUS[x.status].label}</StatusPill></td>
                         <td className="px-5 py-3">
                           {x.status === 'received'
                             ? <Button variant={x.selected ? 'primary' : 'secondary'} aria-pressed={x.selected} disabled={busy === x.id} onClick={() => toggle(x)}>{x.selected ? <><Check size={15} aria-hidden /> Seçildi</> : 'Seç'}</Button>
-                            : x.status === 'requested' ? <Button variant="secondary" onClick={() => setForm({ quote: x })}>Yanıt gir</Button> : '—'}
+                            : x.status === 'requested' ? (
+                              x.reply?.suggestion?.has_price ? <Button onClick={() => review(x)}>Öneriyi incele</Button>
+                                : x.reply && !x.reply.read ? <Button variant="secondary" disabled={busy === x.id} onClick={() => readReply(x)}>{busy === x.id ? 'Okunuyor…' : 'Maliyeti oku'}</Button>
+                                : <Button variant="secondary" onClick={() => setForm({ quote: x })}>Yanıt gir</Button>
+                            ) : '—'}
                         </td>
                         <td className="px-5 py-3">
                           <span className="flex gap-1">

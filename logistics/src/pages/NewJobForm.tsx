@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { AlertCircle, Check, Plus, Route as RouteIcon, Trash2 } from 'lucide-react'
 import { assumedDimsFor, chargeableWeight } from '@shared/calc'
 import { infoChecklist, parseShipmentPayload, type ShipmentPayload } from '@shared/shipment'
-import { ApiError, api } from '@/lib/api'
+import type { JobDraft, LlmUsage } from '@shared/mailExtract'
+import { ApiError, api, mailApi } from '@/lib/api'
 import { useAsync } from '@/lib/useAsync'
 import { fmtKg } from '@/lib/format'
 import type { PortAirport, ShipmentDetail } from '@/lib/types'
@@ -59,33 +60,42 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
   const nav = useNavigate()
   const s0 = initial?.shipment
   const editing = !!initial
+  // E-posta sayfasından "Bu mailden iş oluştur" ile gelindiyse: LLM'in çıkardığı taslak. Yalnız formu doldurur; kullanıcı kontrol edip kaydeder.
+  const fromMail = useLocation().state as { draft?: JobDraft; mailId?: string; mailSubject?: string | null; usage?: LlmUsage; model?: string; costUsd?: number | null } | null
+  const draft = editing ? undefined : fromMail?.draft
+  const n2 = (n: number | null) => (n == null ? '' : String(n))
   const customers = useAsync(() => api.parties('customer'), [])
 
   const [customerId, setCustomerId] = useState(s0?.customer?.id ?? '')
-  const [newCustomer, setNewCustomer] = useState('')
+  const [newCustomer, setNewCustomer] = useState(draft?.customer_name ?? '')
   const [addingCustomer, setAddingCustomer] = useState(false)
   const [reference, setReference] = useState('')
-  const [customerRef, setCustomerRef] = useState(s0?.customer_ref ?? '')
-  const [originCountry, setOriginCountry] = useState(s0?.origin_country ?? '')
+  const [customerRef, setCustomerRef] = useState(s0?.customer_ref ?? draft?.customer_ref ?? '')
+  const [originCountry, setOriginCountry] = useState(s0?.origin_country ?? draft?.origin_country ?? '')
   const [pickups, setPickups] = useState<PickupForm[]>(() => initial?.pickups.length
     ? initial.pickups.map((p) => ({ company: p.company ?? '', address: p.address ?? '', city: p.city ?? '', country: p.country ?? '',
         contact_name: p.contact_name ?? '', contact_phone: p.contact_phone ?? '', ready: p.ready_now ? 'now' : p.ready_date ? 'date' : '',
         ready_date: p.ready_date?.slice(0, 10) ?? '', city_limits_only: p.city_limits_only }))
-    : [emptyPickup()])
+    : draft?.pickups.length
+      ? draft.pickups.map((p) => ({ company: p.company ?? '', address: p.address ?? '', city: p.city ?? '', country: p.country ?? '', contact_name: p.contact_name ?? '',
+          contact_phone: p.contact_phone ?? '', ready: p.ready, ready_date: p.ready_date ?? '', city_limits_only: false }))
+      : [emptyPickup()])
   const [packages, setPackages] = useState<PackageForm[]>(() => initial?.packages.length
     ? initial.packages.map((p) => ({ quantity: String(p.quantity), length_cm: numStr(p.length_cm), width_cm: numStr(p.width_cm), height_cm: numStr(p.height_cm),
         weight_kg: numStr(p.weight_kg), packaging: p.packaging ?? '', dims_assumed: p.dims_assumed }))
-    : [emptyPackage()])
-  const [cargoType, setCargoType] = useState(s0?.cargo_type ?? 'unknown')
+    : draft?.packages.length
+      ? draft.packages.map((p) => ({ quantity: String(p.quantity), length_cm: n2(p.length_cm), width_cm: n2(p.width_cm), height_cm: n2(p.height_cm), weight_kg: n2(p.weight_kg), packaging: p.packaging ?? '', dims_assumed: false }))
+      : [emptyPackage()])
+  const [cargoType, setCargoType] = useState<string>(s0?.cargo_type ?? draft?.cargo_type ?? 'unknown')
   const [stackable, setStackable] = useState(s0?.stackable !== false)
-  const [deliveryMode, setDeliveryMode] = useState<string>(s0?.delivery_mode ?? 'airport')
-  const [destAirport, setDestAirport] = useState(s0?.dest_airport ?? '')
-  const [vesselName, setVesselName] = useState(s0?.vessel_name ?? '')
-  const [destPort, setDestPort] = useState(s0?.dest_port ?? '')
-  const [vesselEta, setVesselEta] = useState(s0?.vessel_eta?.slice(0, 10) ?? '')
-  const [deadline, setDeadline] = useState(s0?.deadline?.slice(0, 10) ?? '')
+  const [deliveryMode, setDeliveryMode] = useState<string>(s0?.delivery_mode ?? draft?.delivery_mode ?? 'airport')
+  const [destAirport, setDestAirport] = useState(s0?.dest_airport ?? draft?.dest_airport ?? '')
+  const [vesselName, setVesselName] = useState(s0?.vessel_name ?? draft?.vessel_name ?? '')
+  const [destPort, setDestPort] = useState(s0?.dest_port ?? draft?.dest_port ?? '')
+  const [vesselEta, setVesselEta] = useState(s0?.vessel_eta?.slice(0, 10) ?? draft?.vessel_eta ?? '')
+  const [deadline, setDeadline] = useState(s0?.deadline?.slice(0, 10) ?? draft?.deadline ?? '')
   const [flightPref, setFlightPref] = useState(s0?.flight_preference ?? '')
-  const [notes, setNotes] = useState(s0?.notes ?? '')
+  const [notes, setNotes] = useState(s0?.notes ?? draft?.notes ?? '')
 
   const [suggestion, setSuggestion] = useState<PortAirport | null>(null)
   const [saving, setSaving] = useState(false)
@@ -110,7 +120,7 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
       ...(editing ? {} : { reference }), customer_party_id: customerId || null, customer_ref: customerRef, origin_country: originCountry,
       delivery_mode: deliveryMode, dest_airport: destAirport, vessel_name: deliveryMode === 'vessel' ? vesselName : '',
       dest_port: deliveryMode === 'vessel' ? destPort : '', vessel_eta: deliveryMode === 'vessel' ? vesselEta : '',
-      deadline, cargo_type: cargoType, stackable, flight_preference: flightPref || null, notes, source: 'form',
+      deadline, cargo_type: cargoType, stackable, flight_preference: flightPref || null, notes, source: draft ? 'mail' : 'form',
     },
     pickups: pickups.map((p) => ({
       company: p.company, address: p.city_limits_only ? '' : p.address, city: p.city, country: p.country || originCountry,
@@ -158,7 +168,10 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
         nav(`/isler/${initial.shipment.id}`)
       } else {
         const r = await api.createShipment(payload)
-        nav(`/isler/${r.shipment.id}`)
+        // Taslağın geldiği mail yeni işe bağlanır; bağlanamazsa iş yine oluşmuştur, mail E-posta sayfasından elle bağlanır.
+        // Bağlama başarılıysa iş, gönderene yanıt taslağı açık olarak Yazışmalar sekmesinde açılır.
+        const linked = fromMail?.mailId ? await mailApi.link(fromMail.mailId, r.shipment.id).then(() => true, () => false) : false
+        nav(linked ? `/isler/${r.shipment.id}?sekme=yazismalar&yanit=${fromMail!.mailId}` : `/isler/${r.shipment.id}`)
       }
     } catch (e) {
       setSubmitError(e instanceof ApiError ? e : new ApiError(0, editing ? 'Değişiklikler kaydedilemedi' : 'İş oluşturulamadı'))
@@ -167,11 +180,30 @@ export default function NewJobForm({ initial }: { initial?: ShipmentDetail }) {
   }
 
   const customerList = customers.data?.parties ?? []
+  // Maildeki müşteri adı kayıtlı bir müşteriyle aynıysa onu seç; değilse ad "yeni müşteri" kutusunda bekler.
+  useEffect(() => {
+    if (!draft?.customer_name || customerId) return
+    const hit = customerList.find((c) => c.name.trim().toLocaleLowerCase('tr') === draft.customer_name!.trim().toLocaleLowerCase('tr'))
+    if (hit) { setCustomerId(hit.id); setNewCustomer('') }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customers.data])
 
   return (
     <>
       <PageHeader eyebrow="Lojistik operasyon" title={editing ? `${s0!.reference} · Düzenle` : 'Yeni iş'}
         desc={editing ? 'Talep bilgilerini güncelleyin. Referans numarası değişmez.' : 'Talebi adım adım girin. Eksik bilgi olsa da başlatabilirsiniz; sistem neyin eksik olduğunu işaretler.'} />
+      {draft && (
+        <div role="status" className="flex flex-col gap-2 rounded-xl border border-warn-line bg-warn-bg p-4 text-sm">
+          <span className="font-semibold">Bu form maildeki bilgilerle dolduruldu{fromMail?.mailSubject ? `: ${fromMail.mailSubject}` : ''}</span>
+          <span className="text-ink-2">Bilgileri yapay zekâ çıkardı; yanlış veya eksik olabilir. Kaydetmeden önce her alanı maille karşılaştırın. Ağırlık hesabı ve eksik bilgi kontrolü her zamanki gibi sistem tarafından yapılır.</span>
+          {!draft.is_request && <span className="font-medium text-warn">Model bu mailin bir fiyat ya da sevkiyat talebi olduğundan emin değil.</span>}
+          {draft.uncertain.length > 0 && (
+            <ul className="m-0 list-disc pl-5 text-ink-2">{draft.uncertain.map((u) => <li key={u}>{u}</li>)}</ul>
+          )}
+          {fromMail?.usage && <span className="text-[12.5px] text-ink-3">Bu okuma: {fromMail.usage.input} giriş + {fromMail.usage.output} çıkış token{fromMail.usage.reasoning ? ` (${fromMail.usage.reasoning} akıl yürütme)` : ''} · {fromMail.model}{fromMail.costUsd != null ? ` · yaklaşık ${fromMail.costUsd.toLocaleString('tr-TR', { minimumFractionDigits: 4, maximumFractionDigits: 4 })} $` : ''}</span>}
+          {draft.customer_name && !customerId && <span className="text-ink-2">Müşteri "{draft.customer_name}" kayıtlı değil; adı "yeni müşteri" kutusuna yazıldı, <strong>Ekle</strong>'ye basarak ekleyin.</span>}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-start gap-6">
         <div className="flex min-w-0 flex-[999_1_560px] flex-col gap-4">

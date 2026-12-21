@@ -9,6 +9,7 @@ import { Router, type Request, type Response } from 'express'
 import { pgCode, query, queryOne } from '../lib/db.js'
 import { HttpError, requireUser, type AuthedUser } from '../lib/requireUser.js'
 import { assumedDimsFor, chargeableWeight, parseReference, type PackageInput } from '../lib/logistics/calc.js'
+import { normalizePml } from '../lib/logistics/modaltrans.js'
 import {
   STAGES, UUID_RE, infoChecklist, initialState, parsePartyInput, parseShipmentPayload,
   type PackageRow, type PickupInput, type ShipmentInput,
@@ -228,6 +229,33 @@ router.patch('/shipments/:id', handle(async ({ user, req }) => {
     [id, user.orgId, ...cols.map((c) => patch[c])])
   if (!upd) throw new HttpError(404, 'İş bulunamadı')
   return loadShipment(user.orgId, id)
+}))
+
+/**
+ * İşin referansını Modaltrans'ın verdiği PML numarasıyla değiştirir. Numara kuruluş içinde tekildir;
+ * sayaç gerekiyorsa ileri çekilir ki sonraki otomatik numara bununla çakışmasın.
+ */
+router.put('/shipments/:id/reference', handle(async ({ user, req }) => {
+  const id = idParam(req)
+  const ref = normalizePml((req.body as Row | undefined)?.reference)
+  if (!ref) throw new HttpError(400, 'Girdi geçersiz', ['Referans PML ve ardından 6 rakam olmalı (ör. PML262831)'])
+  const cur = await queryOne<{ reference: string }>('SELECT reference FROM lg_shipments WHERE id = $1 AND org_id = $2', [id, user.orgId])
+  if (!cur) throw new HttpError(404, 'İş bulunamadı')
+  if (cur.reference !== ref) {
+    try {
+      await query('UPDATE lg_shipments SET reference = $3 WHERE id = $1 AND org_id = $2', [id, user.orgId, ref])
+    } catch (e) {
+      if (pgCode(e) === '23505') throw new HttpError(409, 'Bu referansla başka bir iş zaten var')
+      throw e
+    }
+    const parsed = parseReference(ref)
+    if (parsed) {
+      await query(`INSERT INTO lg_ref_counters (org_id, year, last_seq) VALUES ($1, $2, $3)
+                   ON CONFLICT (org_id, year) DO UPDATE SET last_seq = GREATEST(lg_ref_counters.last_seq, EXCLUDED.last_seq)`, [user.orgId, parsed.year, parsed.seq])
+    }
+    console.log('[logistics] referans değişti', cur.reference, '→', ref, 'kullanıcı', user.userId)
+  }
+  return { id, reference: ref, previous: cur.reference }
 }))
 
 /** Talebi düzenle: form alanları + toplama + paketler baştan yazılır. Referans ve kalemler korunur. */

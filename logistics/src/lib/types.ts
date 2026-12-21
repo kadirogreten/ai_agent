@@ -2,6 +2,7 @@ import type { InfoCheck, Stage } from '@shared/shipment'
 import type { DocKind, DocStatus, MilestoneKind } from '@shared/ops'
 import type { Currency, OfferStatus, OfferStepInput, QuoteKind, QuoteStatus } from '@shared/offer'
 import type { WeightResult } from '@shared/calc'
+import type { CostSuggestion } from '@shared/costExtract'
 
 export type WaitingOn = 'you' | 'agent' | 'external' | 'none'
 
@@ -69,6 +70,8 @@ export type CostQuote = {
   kind: QuoteKind; status: QuoteStatus; selected: boolean; currency: Currency; amount: number | null; rate_per_kg: number | null; chargeable_kg: number | null
   carrier: string | null; routing: string | null; transit_time: string | null; valid_until: string | null; notes: string | null
   requested_at: string; received_at: string | null
+  /** Bu sorguya gelen son forwarder yanıtı (mail) ve varsa yapay zekânın okuduğu öneri. */
+  reply?: { message_id: string; received_at: string | null; from_email: string | null; read: boolean; suggestion: CostSuggestion | null } | null
 }
 
 export type Offer = {

@@ -16,7 +16,7 @@ const router = Router()
 type Row = Record<string, unknown>
 
 /** İş bu organizasyona mı ait? Değilse 404 (varlığını da sızdırmaz). */
-async function shipmentOf(orgId: string, id: string): Promise<Row> {
+export async function shipmentOf(orgId: string, id: string): Promise<Row> {
   const s = await queryOne<Row>('SELECT * FROM lg_shipments WHERE id = $1 AND org_id = $2', [id, orgId])
   if (!s) throw new HttpError(404, 'İş bulunamadı')
   return s
@@ -30,7 +30,7 @@ async function setFlow(shipmentId: string, f: { stage?: string; waiting_on: stri
     [shipmentId, f.stage ?? null, f.waiting_on, f.next_step])
 }
 
-async function contextOf(s: Row): Promise<RequestContext> {
+export async function contextOf(s: Row): Promise<RequestContext> {
   const [pickups, packages] = await Promise.all([
     query<Row>('SELECT * FROM lg_pickups WHERE shipment_id = $1 ORDER BY seq', [s.id]),
     query<Row>('SELECT * FROM lg_packages WHERE shipment_id = $1 ORDER BY seq', [s.id]),
@@ -59,12 +59,14 @@ async function contextOf(s: Row): Promise<RequestContext> {
 
 // ── Maliyet kayıtları ───────────────────────────────────────────────────────
 const QUOTE_SQL = `
-  SELECT q.*, json_build_object('id', p.id, 'name', p.name, 'language', p.language) AS party
+  SELECT q.*, json_build_object('id', p.id, 'name', p.name, 'language', p.language) AS party,
+         (SELECT json_build_object('message_id', m.id, 'received_at', m.received_at, 'from_email', m.from_email, 'read', m.cost_read_at IS NOT NULL, 'suggestion', m.cost_suggestion)
+            FROM lg_mail_messages m WHERE m.quote_id = q.id AND m.removed_at IS NULL ORDER BY m.received_at DESC NULLS LAST LIMIT 1) AS reply
     FROM lg_cost_quotes q JOIN lg_parties p ON p.id = q.party_id`
 const QUOTE_COLS = ['party_id', 'kind', 'status', 'selected', 'currency', 'amount', 'rate_per_kg', 'chargeable_kg',
   'carrier', 'routing', 'transit_time', 'valid_until', 'notes'] as const
 
-async function afterQuoteChange(shipmentId: string): Promise<void> {
+export async function afterQuoteChange(shipmentId: string): Promise<void> {
   const c = await queryOne<{ requested: number; received: number; offers: number }>(`
     SELECT count(*) FILTER (WHERE status = 'requested')::int AS requested, count(*) FILTER (WHERE status = 'received')::int AS received,
            (SELECT count(*)::int FROM lg_offers WHERE shipment_id = $1 AND status <> 'superseded') AS offers

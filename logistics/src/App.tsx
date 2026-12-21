@@ -12,6 +12,7 @@ import PortGuide from '@/pages/PortGuide'
 import Approvals from '@/pages/Approvals'
 import Tutorial from '@/pages/Tutorial'
 import Users from '@/pages/Users'
+import Mail from '@/pages/Mail'
 import Account, { ForcedPasswordChange } from '@/pages/Account'
 
 export default function App() {
@@ -26,6 +27,7 @@ export default function App() {
         <Route path="isler" element={<Jobs />} />
         <Route path="isler/:id" element={<JobDetail />} />
         <Route path="isler/:id/duzenle" element={<EditJob />} />
+        <Route path="eposta" element={<Mail />} />
         <Route path="hesap" element={<Account />} />
         {session.user.role === 'admin' && <Route path="kullanicilar" element={<Users />} />}
         <Route path="baslangic" element={<Tutorial />} />
