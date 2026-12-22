@@ -10,6 +10,7 @@ import { useAsync } from '@/lib/useAsync'
 import { fmtDate, fmtKg } from '@/lib/format'
 import type { OpsData, ShipmentDetail } from '@/lib/types'
 import { Button, Card, EmptyState, ErrorState, Loading, SectionTitle } from '@/design/ui'
+import BookingConfirmCard from './BookingConfirmCard'
 
 const fmtWhen = (iso: string | null | undefined) => (iso ? new Intl.DateTimeFormat('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '—')
 /** datetime-local alanı için yerel saat metni (YYYY-AA-GGTSS:DD). */
@@ -214,6 +215,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
   return (
     <div className="flex flex-wrap items-start gap-6">
       <div className="flex min-w-0 flex-[999_1_520px] flex-col gap-5">
+        <BookingConfirmCard shipmentId={s.id} onChanged={changed} />
         {!ops.accepted_offer && (
           <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warn-line bg-warn-bg p-3.5 text-sm">
             <AlertTriangle size={18} aria-hidden className="mt-0.5 flex-none text-warn" />

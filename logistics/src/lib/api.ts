@@ -6,6 +6,7 @@ import type { DocKind } from '@shared/ops'
 import type { JobDraft, LlmPrices, LlmUsage } from '@shared/mailExtract'
 import type { ReplyDraft } from '@shared/mailReply'
 import type { CostSuggestion } from '@shared/costExtract'
+import type { BookingConfirm } from '@shared/bookingConfirm'
 import type { OpsData } from './types'
 import type { Approval, CostQuote, DashboardData, Offer, Party, PartyActivity, PartyBody, PortAirport, ShipmentDetail, ShipmentListRow } from './types'
 
@@ -87,10 +88,10 @@ export type MailSettings = {
 }
 export type MailMessage = {
   id: string; subject: string | null; from_name: string | null; from_email: string | null; to_emails: string[]; cc_emails: string[]; received_at: string | null
-  body_preview: string | null; body_text?: string | null; has_attachments: boolean; shipment_id: string | null; match_kind: 'auto' | 'manual' | 'none'; match_reason: string | null; removed_at: string | null; replied_at: string | null; quote_id: string | null
+  body_preview: string | null; body_text?: string | null; has_attachments: boolean; shipment_id: string | null; match_kind: 'auto' | 'manual' | 'none'; match_reason: string | null; removed_at: string | null; replied_at: string | null; quote_id: string | null; offer_id: string | null; booking_reply: boolean
   shipment: { id: string; reference: string; vessel_name: string | null } | null
 }
-export type CostCandidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; already_asked: boolean; in_origin: boolean }
+export type CostCandidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; contacts: { name: string | null; email: string }[]; already_asked: boolean; in_origin: boolean }
 export type OutboxRow = { id: string; kind: string; to_email: string | null; subject: string; body_text: string; sent_at: string; sent_by_name: string | null; attachment_name: string | null }
 export type LlmSpend = { calls: number; cost: number; unpriced: number; month_calls: number; month_cost: number; month_tokens: number }
 export type LlmUsageRow = { id: string; created_at: string; model: string; input_tokens: number; cached_tokens: number; output_tokens: number; reasoning_tokens: number; cost_usd: number | null; mail_subject: string | null; user_name: string | null }
@@ -102,7 +103,7 @@ export const mailApi = {
   removeLlm: () => authed<LlmSettings>('DELETE', '/api/mail/llm'),
   extract: (id: string) => authed<{ draft: JobDraft; model: string; usage: LlmUsage; cost_usd: number | null; mail: { id: string; subject: string | null } }>('POST', `/api/mail/messages/${id}/extract`),
   settings: () => authed<MailSettings>('GET', '/api/mail/settings'),
-  replyDraft: (id: string, lang?: 'tr' | 'en') => authed<{ draft: ReplyDraft; to: { name: string | null; email: string | null }; cc: string[]; replied_at: string | null; removed: boolean }>('GET', `/api/mail/messages/${id}/reply-draft${lang ? `?lang=${lang}` : ''}`),
+  replyDraft: (id: string, lang?: 'tr' | 'en', kind?: 'offer_ack' | 'flight_info') => authed<{ draft: ReplyDraft; to: { name: string | null; email: string | null }; cc: string[]; replied_at: string | null; removed: boolean }>('GET', `/api/mail/messages/${id}/reply-draft?${new URLSearchParams({ ...(lang ? { lang } : {}), ...(kind ? { kind } : {}) }).toString()}`),
   reply: (id: string, p: { subject: string; body: string; kind: string; again: boolean; attach_pdf: boolean; lang: 'tr' | 'en'; reply_all: boolean }) => authed<{ sent: boolean; to: string; attachment: string | null }>('POST', `/api/mail/messages/${id}/reply`, p),
   /** Booking özeti PDF'i (önizleme). Oturum başlığı gerektiği için dosya olarak indirilir. */
   bookingPdf: async (id: string, lang: 'tr' | 'en'): Promise<Blob> => {
@@ -112,6 +113,14 @@ export const mailApi = {
     if (!res.ok) { const j = await res.json().catch(() => ({})) as { error?: string }; throw new ApiError(res.status, j.error ?? 'PDF alınamadı') }
     return res.blob()
   },
+  offerSendPreview: (offerId: string) => authed<{ can_send: boolean; reason: string | null; to: { name: string | null; email: string | null } | null; cc: string[]; subject: string | null }>('GET', `/api/mail/offers/${offerId}/send-preview`),
+  sendOffer: (offerId: string, replyAll: boolean) => authed<{ sent: boolean; to: string; marked: boolean }>('POST', `/api/mail/offers/${offerId}/send`, { reply_all: replyAll }),
+  readOfferReply: (id: string) => authed<{ cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-offer-reply`),
+  bookingPreview: (shipmentId: string) => authed<{ can_send: boolean; reason: string | null; party: { id: string; name: string } | null; contacts: { name: string | null; email: string }[]; subject: string | null; body: string | null; already_sent_at: string | null; in_thread: boolean }>('GET', `/api/mail/booking-request/preview?shipment_id=${shipmentId}`),
+  sendBooking: (p: { shipment_id: string; subject: string; body: string; again: boolean }) => authed<{ sent: boolean; to: string }>('POST', '/api/mail/booking-request/send', p),
+  bookingConfirm: (shipmentId: string) => authed<{ reply: { message_id: string; from_email: string | null; received_at: string | null; preview: string | null; read: boolean; confirm: BookingConfirm | null; applied: string[] } | null; requested_at: string | null; customer_mail_id: string | null }>('GET', `/api/mail/booking-confirm?shipment_id=${shipmentId}`),
+  readBooking: (id: string) => authed<{ applied: string[] }>('POST', `/api/mail/messages/${id}/read-booking`),
+  setFeeRule: (unit: string, basis: string) => authed<{ recomputed: number }>('PUT', '/api/mail/fee-rules', { unit, basis }),
   readCost: (id: string) => authed<{ suggestion: CostSuggestion; usage: LlmUsage; cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-cost`),
   costCandidates: (shipmentId: string) => authed<{ candidates: CostCandidate[]; origin_country: string | null; mailbox_connected: boolean; subject: string; body: string }>('GET', `/api/mail/cost-request/candidates?shipment_id=${shipmentId}`),
   sendCostRequest: (p: { shipment_id: string; party_ids: string[]; subject: string; body: string }) =>

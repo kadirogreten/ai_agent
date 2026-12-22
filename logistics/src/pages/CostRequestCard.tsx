@@ -61,7 +61,10 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
                     <span className="min-w-0">
                       <span className="font-medium">{x.name}</span> <span className="text-ink-3">· {[x.city, x.country].filter(Boolean).join(', ') || 'ülke girilmemiş'}</span>
                       {x.already_asked && <span className="ml-2 rounded-full bg-neutral-bg px-2 py-0.5 text-[11.5px] font-medium text-ink-2">Bu iş için soruldu</span>}
-                      <span className="block break-all text-[13px] text-ink-2">{x.emails.length ? x.emails.join(', ') : 'E-posta adresi yok — Taraflar sayfasından ekleyin'}</span>
+                      {x.contacts.length === 0 ? <span className="block text-[13px] text-ink-2">E-posta adresi yok — Taraflar sayfasından ekleyin</span>
+                        : x.contacts.map((k) => (
+                          <span key={k.email} className="block break-all text-[13px] text-ink-2">{k.name ? <><strong className="font-medium text-ink">{k.name}</strong> · </> : <span className="text-ink-3">(ad girilmemiş) · </span>}{k.email}</span>
+                        ))}
                     </span>
                   </label>
                 </li>
@@ -89,7 +92,7 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
               <Button onClick={send} disabled={busy || picked.size === 0 || !d.mailbox_connected}><Send size={15} aria-hidden /> {busy ? 'Gönderiliyor…' : `Seçilenlere gönder (${picked.size})`}</Button>
               <Button variant="secondary" onClick={() => setEditing((v) => !v)} disabled={busy}>{editing ? 'Metni kapat' : 'Metni düzenle'}</Button>
             </div>
-            <span className="hint">Her forwarder'a ayrı mail gider; birbirlerini görmezler. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
+            <span className="hint">Her forwarder'a ayrı mail gider; birbirlerini görmezler. Tek irtibat kişisi varsa mail adıyla ("Dear …,") başlar. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
           </>
         )}
       </div>

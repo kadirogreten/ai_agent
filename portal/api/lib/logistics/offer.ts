@@ -7,7 +7,7 @@ import type { ValidationResult } from './shipment.js'
 
 export const QUOTE_KINDS = ['airfreight', 'dob', 'customs', 'pickup', 'courier', 'other'] as const
 export const QUOTE_STATUSES = ['requested', 'received', 'declined'] as const
-export const CURRENCIES = ['USD', 'EUR', 'TRY', 'GBP'] as const
+export const CURRENCIES = ['USD', 'EUR', 'TRY', 'GBP', 'MAD', 'KRW', 'SGD', 'AED', 'CNY', 'JPY', 'CHF'] as const
 export const OFFER_STATUSES = ['draft', 'pending_approval', 'approved', 'sent', 'accepted', 'rejected', 'superseded'] as const
 export const OFFER_ACTIONS = ['submit', 'approve', 'return', 'mark_sent', 'customer_accept', 'customer_reject'] as const
 
@@ -17,7 +17,7 @@ export type Currency = typeof CURRENCIES[number]
 export type OfferStatus = typeof OFFER_STATUSES[number]
 export type OfferAction = typeof OFFER_ACTIONS[number]
 
-export const CURRENCY_SYMBOL: Record<Currency, string> = { USD: '$', EUR: '€', TRY: '₺', GBP: '£' }
+export const CURRENCY_SYMBOL: Record<Currency, string> = { USD: '$', EUR: '€', TRY: '₺', GBP: '£', MAD: 'MAD ', KRW: '₩', SGD: 'S$', AED: 'AED ', CNY: 'CN¥', JPY: '¥', CHF: 'CHF ' }
 export const QUOTE_KIND_LABEL: Record<QuoteKind, string> = {
   airfreight: 'Havayolu', dob: 'DOB (gemiye teslim)', customs: 'Gümrük', pickup: 'Toplama / iç nakliye', courier: 'Kurye', other: 'Diğer',
 }
@@ -213,7 +213,7 @@ export function renderOfferText(o: OfferInput, c: OfferContext): string {
   const tr = o.language === 'tr'
   const from = c.origin ?? '…'
   const to = c.delivery_mode === 'vessel' ? (c.dest_port ?? '…') : (c.dest_airport ?? '…')
-  const hello = tr ? `${o.addressee ?? '…'} merhaba,` : `Dear ${o.addressee ?? 'Sir/Madam'},`
+  const hello = tr ? (o.addressee ? `${o.addressee} merhaba,` : 'Merhaba,') : `Dear ${o.addressee ?? 'Sir/Madam'},`
   const intro = o.intro ?? (tr
     ? `Aşağıda belirtilen paket ölçülerine istinaden, ${from} toplama, ${to} ${c.delivery_mode === 'vessel' ? 'gemi teslim' : 'havalimanı teslim'} için teklifimiz aşağıdaki gibidir.\nTeklifimizi değerlendirmeniz sonrası, yorumlarınızı ve onayınızı rica ederiz.`
     : `Based on the package details below, please find our offer for pick-up from ${from} and ${c.delivery_mode === 'vessel' ? `delivery on board at ${to}` : `delivery to ${to} airport`}.\nWe look forward to your comments and confirmation.`)

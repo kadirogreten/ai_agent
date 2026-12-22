@@ -3,6 +3,7 @@ import type { DocKind, DocStatus, MilestoneKind } from '@shared/ops'
 import type { Currency, OfferStatus, OfferStepInput, QuoteKind, QuoteStatus } from '@shared/offer'
 import type { WeightResult } from '@shared/calc'
 import type { CostSuggestion } from '@shared/costExtract'
+import type { OfferReply } from '@shared/offerReply'
 
 export type WaitingOn = 'you' | 'agent' | 'external' | 'none'
 
@@ -79,6 +80,8 @@ export type Offer = {
   addressee: string | null; intro: string | null; steps: OfferStepInput[]; total: number; has_at_cost: boolean; body_text: string
   valid_until: string | null; revision_reason: string | null; created_by_name: string | null; approved_by_name: string | null
   created_at: string; submitted_at: string | null; approved_at: string | null; sent_at: string | null; decided_at: string | null
+  /** Müşterinin bu teklife son yanıtı (mail) ve varsa yapay zekânın okuduğu karar. */
+  customer_reply?: { message_id: string; received_at: string | null; from_email: string | null; preview: string | null; read: boolean; reply: OfferReply | null } | null
 }
 
 export type Approval = {

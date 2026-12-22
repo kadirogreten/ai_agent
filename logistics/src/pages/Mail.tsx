@@ -217,7 +217,7 @@ function LlmCard({ s, onChanged }: { s: LlmSettings; onChanged: () => void }) {
               <span className="hint">Bu ayki harcama bu tutarı aşacaksa mail OpenAI'ye gönderilmez.</span>
             </div>
             <label className="flex cursor-pointer items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5" checked={autoCosts} onChange={(e) => setAutoCosts(e.target.checked)} />
-              <span>Forwarder yanıtlarındaki fiyatı kendiliğinden oku<span className="hint block">Açıkken, maliyet sorduğunuz bir forwarder'dan yanıt gelince mail OpenAI'ye gönderilir ve fiyat öneri olarak Maliyet sekmesine düşer. Kapalıyken "Maliyeti oku" düğmesiyle siz okutursunuz. Her iki durumda da tutarı siz onaylarsınız.</span></span></label>
+              <span>Forwarder ve müşteri yanıtlarını kendiliğinden oku<span className="hint block">Açıkken, maliyet sorduğunuz ya da rezervasyon istediğiniz forwarder'dan, ya da teklif gönderdiğiniz müşteriden yanıt gelince mail OpenAI'ye gönderilir; fiyat Maliyet sekmesine, müşterinin kararı Teklif sekmesine öneri olarak düşer, rezervasyon teyidi Operasyon'daki kayda işlenir. Kapalıyken düğmeyle siz okutursunuz. Her iki durumda da son kararı siz işaretlersiniz.</span></span></label>
             <div className="flex flex-wrap gap-2">
               <Button type="submit" disabled={busy}>{busy ? 'Kaydediliyor…' : 'Kaydet'}</Button>
               {s.configured && <Button variant="secondary" onClick={() => { setEditing(false); setKey(''); setModel(s.model); setPIn(ps(s.prices.in)); setPCached(ps(s.prices.cached)); setPOut(ps(s.prices.out)); setBudget(String(s.monthly_budget_usd)); setError(null) }} disabled={busy}>Vazgeç</Button>}
@@ -236,15 +236,16 @@ function LlmCard({ s, onChanged }: { s: LlmSettings; onChanged: () => void }) {
 }
 
 /** Yanıt hazırlama: kalıptan gelen metin düzenlenebilir; "Gönder"e basılmadan hiçbir şey gitmez. */
-export function ReplyComposer({ mailId, onSent, onClose }: { mailId: string; onSent: () => void; onClose: () => void }) {
+export function ReplyComposer({ mailId, onSent, onClose, kind }: { mailId: string; onSent: () => void; onClose: () => void; kind?: 'offer_ack' | 'flight_info' }) {
   const [lang, setLang] = useState<'tr' | 'en' | undefined>(undefined)
-  const d = useAsync(() => mailApi.replyDraft(mailId, lang), [mailId, lang])
+  const d = useAsync(() => mailApi.replyDraft(mailId, lang, kind), [mailId, lang, kind])
   const [subject, setSubject] = useState('')
   const [body, setBody] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
   const [sent, setSent] = useState<string | null>(null)
-  const [attach, setAttach] = useState(true)
+  // Ara yanıtta booking özeti eklenmez (müşteri onu ilk yanıtta aldı); istenirse işaretlenir.
+  const [attach, setAttach] = useState(!kind)
   const [replyAll, setReplyAll] = useState(true)
   // Taslak (ya da dil) değişince alanlar yeniden dolar.
   useEffect(() => { if (d.data) { setSubject(d.data.draft.subject); setBody(d.data.draft.body) } }, [d.data])
@@ -267,7 +268,7 @@ export function ReplyComposer({ mailId, onSent, onClose }: { mailId: string; onS
   return (
     <div className="flex flex-col gap-3 rounded-[10px] border border-line bg-subtle p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-semibold">{draft.kind === 'missing_info' ? `Eksik bilgi iste (${draft.missing.length} madde)` : 'İşin açıldığını bildir'}</span>
+        <span className="text-sm font-semibold">{draft.kind === 'missing_info' ? `Eksik bilgi iste (${draft.missing.length} madde)` : draft.kind === 'offer_ack' ? 'Onay için teşekkür ve bilgilendirme' : draft.kind === 'flight_info' ? 'Uçuş bilgisi'  : 'İşin açıldığını bildir'}</span>
         <div role="group" aria-label="Yanıt dili" className="inline-flex rounded-[9px] bg-neutral-bg p-[3px]">
           {(['tr', 'en'] as const).map((k) => (
             <button key={k} type="button" aria-pressed={draft.lang === k} onClick={() => setLang(k)}
@@ -290,7 +291,7 @@ export function ReplyComposer({ mailId, onSent, onClose }: { mailId: string; onS
       <div className="flex flex-col gap-1.5">
         <label htmlFor={`rb-${mailId}`} className="label">Metin</label>
         <textarea id={`rb-${mailId}`} className="field min-h-[260px] font-sans leading-relaxed" value={body} maxLength={5000} onChange={(e) => setBody(e.target.value)} />
-        <span className="hint">Metin işteki eksik bilgi listesinden hazırlandı; göndermeden önce düzeltebilirsiniz. Özgün mail yanıtın altına alıntılanır.</span>
+        <span className="hint">Metin kalıptan hazırlandı; göndermeden önce düzeltebilirsiniz. Özgün mail yanıtın altına alıntılanır.</span>
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <label className="flex cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} /> Booking özetini PDF olarak ekle</label>
@@ -334,7 +335,7 @@ export function MailItem({ m, jobs, onChanged, showJob = true, canExtract = fals
     <li className="flex flex-col gap-2 border-t border-line px-5 py-3.5 first:border-t-0">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <button type="button" aria-expanded={open} onClick={toggle} className="flex min-w-0 flex-[1_1_320px] flex-col gap-0.5 text-left">
-          <span className="flex items-center gap-2 text-sm font-semibold">{m.subject ?? '(konu yok)'}{m.has_attachments && <Paperclip size={14} aria-label="Eki var" className="flex-none text-ink-3" />}{m.removed_at && <span className="flex-none rounded-full bg-neutral-bg px-2 py-0.5 text-[11.5px] font-medium text-ink-2">Kutudan silindi</span>}{m.quote_id && <span className="flex-none rounded-full bg-brand-50 px-2 py-0.5 text-[11.5px] font-medium text-brand">Maliyet yanıtı</span>}{m.replied_at && <span className="flex-none rounded-full bg-ok-bg px-2 py-0.5 text-[11.5px] font-medium text-ok">Yanıtlandı</span>}</span>
+          <span className="flex items-center gap-2 text-sm font-semibold">{m.subject ?? '(konu yok)'}{m.has_attachments && <Paperclip size={14} aria-label="Eki var" className="flex-none text-ink-3" />}{m.removed_at && <span className="flex-none rounded-full bg-neutral-bg px-2 py-0.5 text-[11.5px] font-medium text-ink-2">Kutudan silindi</span>}{m.quote_id && <span className="flex-none rounded-full bg-brand-50 px-2 py-0.5 text-[11.5px] font-medium text-brand">Maliyet yanıtı</span>}{m.offer_id && <span className="flex-none rounded-full bg-brand-50 px-2 py-0.5 text-[11.5px] font-medium text-brand">Teklif yanıtı</span>}{m.booking_reply && <span className="flex-none rounded-full bg-brand-50 px-2 py-0.5 text-[11.5px] font-medium text-brand">Rezervasyon yanıtı</span>}{m.replied_at && <span className="flex-none rounded-full bg-ok-bg px-2 py-0.5 text-[11.5px] font-medium text-ok">Yanıtlandı</span>}</span>
           <span className="break-all text-[13px] text-ink-2">{m.from_name ?? m.from_email ?? 'Gönderen bilinmiyor'}{m.from_name && m.from_email ? ` · ${m.from_email}` : ''} · {fmtWhen(m.received_at)}</span>
           {!open && m.body_preview && <span className="line-clamp-2 text-[13px] text-ink-3">{m.body_preview}</span>}
         </button>

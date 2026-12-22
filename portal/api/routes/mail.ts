@@ -13,12 +13,15 @@ import { query, queryOne } from '../lib/db.js'
 import { HttpError, requireUser, type AuthedUser } from '../lib/requireUser.js'
 import { open, seal, signState, verifyState } from '../lib/secretBox.js'
 import { DEFAULT_LLM_MODEL, buildExtractRequest, draftFromExtraction, DEFAULT_MONTHLY_BUDGET_USD, KNOWN_PRICES, budgetAllows, costUsd, worstCaseCostUsd, looksLikeOpenAIKey, parsePrice, usageFrom, validModelName, type LlmPrices } from '../lib/logistics/mailExtract.js'
-import { buildReply, guessLang, textToHtml, validateReply, type ReplyLang } from '../lib/logistics/mailReply.js'
+import { buildFlightInfo, buildOfferAck, buildReply, guessLang, replySubject, textToHtml, validateReply, type ReplyLang } from '../lib/logistics/mailReply.js'
 import { loadShipment } from './logistics.js'
-import { afterQuoteChange, contextOf, shipmentOf } from './logisticsCommercial.js'
+import { afterQuoteChange, applyOfferTransition, contextOf, shipmentOf } from './logisticsCommercial.js'
 import { renderCostRequest } from '../lib/logistics/offer.js'
-import { airportForPort, contactEmails, countryKey } from '../lib/logistics/geo.js'
-import { buildCostRequest, costFromExtraction, matchQuoteSender, type CostSuggestion } from '../lib/logistics/costExtract.js'
+import { airportForPort, contactEmails, contactList, countryKey, personalizeGreeting } from '../lib/logistics/geo.js'
+import { renderBookingRequest } from '../lib/logistics/bookingRequest.js'
+import { bookingFromExtraction, bookingPatch, buildBookingConfirmRequest, type BookingConfirm, type BookingFields } from '../lib/logistics/bookingConfirm.js'
+import { buildOfferReplyRequest, isOfferRecipient, offerReplyFromExtraction, type OfferReply } from '../lib/logistics/offerReply.js'
+import { FEE_BASES, buildCostRequest, costFromExtraction, matchQuoteSender, unitKey, type CostSuggestion, type FeeBasis, type FeeRules } from '../lib/logistics/costExtract.js'
 import { bookingPdf, bookingPdfName, type BookingPdfInput } from '../lib/bookingPdf.js'
 import { GUID_RE, MAIL_SCOPES, MS_AUTHORITY, buildAuthUrl, matchMessage, normalizeGraphMessage, type MailRow } from '../lib/logistics/mailMatch.js'
 
@@ -313,7 +316,7 @@ router.put('/preferences', handle(async ({ user, req }) => {
 }, { admin: true }))
 
 const MSG_SQL = `
-  SELECT m.id, m.subject, m.from_name, m.from_email, m.to_emails, m.cc_emails, m.received_at, m.body_preview, m.has_attachments, m.shipment_id, m.match_kind, m.match_reason, m.removed_at, m.replied_at, m.quote_id,
+  SELECT m.id, m.subject, m.from_name, m.from_email, m.to_emails, m.cc_emails, m.received_at, m.body_preview, m.has_attachments, m.shipment_id, m.match_kind, m.match_reason, m.removed_at, m.replied_at, m.quote_id, m.offer_id, m.booking_reply,
          CASE WHEN s.id IS NULL THEN NULL ELSE json_build_object('id', s.id, 'reference', s.reference, 'vessel_name', s.vessel_name) END AS shipment
     FROM lg_mail_messages m LEFT JOIN lg_shipments s ON s.id = m.shipment_id`
 
@@ -351,8 +354,8 @@ router.put('/messages/:id/link', handle(async ({ user, req }) => {
       WHERE id = $1 AND org_id = $2 RETURNING id`, [req.params.id, user.orgId, sid ?? null])
   if (!row) throw new HttpError(404, 'Mail bulunamadı')
   // Elle bağlanan mail bir forwarder yanıtıysa hemen maliyet kaydına eşlenir; bağ kaldırıldıysa eşleşme de kalkar.
-  if (sid == null) await query('UPDATE lg_mail_messages SET quote_id = NULL WHERE id = $1', [row.id])
-  else await detectCostReplies(user.orgId).catch(() => undefined)
+  if (sid == null) await query('UPDATE lg_mail_messages SET quote_id = NULL, offer_id = NULL WHERE id = $1', [row.id])
+  else { await detectCostReplies(user.orgId).catch(() => undefined); await detectOfferReplies(user.orgId).catch(() => undefined); await detectBookingReplies(user.orgId).catch(() => undefined) }
   return { ok: true }
 }))
 
@@ -402,6 +405,21 @@ router.get('/messages/:id/reply-draft', handle(async ({ user, req }) => {
   const who = await queryOne<{ full_name: string; org_name: string }>('SELECT u.full_name, o.name AS org_name FROM users u JOIN organizations o ON o.id = u.org_id WHERE u.id = $1', [user.userId])
   const q = req.query.lang
   const lang: ReplyLang = q === 'tr' || q === 'en' ? q : guessLang(`${m.subject ?? ''} ${m.body_preview ?? ''}`)
+  const common = { reference: String(d.shipment.reference), vessel_name: (d.shipment.vessel_name as string | null) ?? null, to_name: m.from_name, original_subject: m.subject, sender_name: who?.full_name ?? '', org_name: who?.org_name ?? '', lang }
+  if (req.query.kind === 'flight_info') {
+    const bk = await queryOne<{ mawb: string | null; carrier: string | null; flight_no: string | null; flight_date: string | null; routing: string | null }>(
+      'SELECT mawb, carrier, flight_no, flight_date::text AS flight_date, routing FROM lg_bookings WHERE shipment_id = $1', [m.shipment_id])
+    const cf = await queryOne<{ booking_confirm: { etd?: string | null; eta?: string | null } | null }>(
+      `SELECT booking_confirm FROM lg_mail_messages WHERE shipment_id = $1 AND booking_reply AND booking_confirm IS NOT NULL ORDER BY received_at DESC NULLS LAST LIMIT 1`, [m.shipment_id])
+    if (!bk?.flight_no && !bk?.flight_date) throw new HttpError(409, 'Rezervasyon kaydında uçuş bilgisi yok; önce forwarder teyidini işleyin ya da Operasyon sekmesinden girin')
+    return { draft: buildFlightInfo({ ...common, dest_airport: (d.shipment.dest_airport as string | null) ?? null, dest_port: (d.shipment.dest_port as string | null) ?? null, delivery_mode: d.shipment.delivery_mode as string,
+      carrier: bk.carrier, flight_no: bk.flight_no, flight_date: bk.flight_date, routing: bk.routing, mawb: bk.mawb, etd: cf?.booking_confirm?.etd ?? null, eta: cf?.booking_confirm?.eta ?? null }),
+      to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: null, removed: !!m.removed_at }
+  }
+  if (req.query.kind === 'offer_ack') {
+    const booked = await queryOne(`SELECT 1 AS x FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' LIMIT 1`, [m.shipment_id])
+    return { draft: buildOfferAck({ ...common, booking_sent: !!booked }), to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: m.replied_at, removed: !!m.removed_at }
+  }
   const draft = buildReply({ reference: String(d.shipment.reference), vessel_name: (d.shipment.vessel_name as string | null) ?? null, checklist: d.checklist,
     to_name: m.from_name, original_subject: m.subject, sender_name: who?.full_name ?? '', org_name: who?.org_name ?? '', lang })
   return { draft, to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: m.replied_at, removed: !!m.removed_at }
@@ -466,14 +484,14 @@ router.get('/outbox', handle(async ({ user, req }) => {
   const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
   if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
   return { rows: await query<Row>(
-    `SELECT o.id, o.kind, o.to_email, o.subject, o.body_text, o.sent_at, o.attachment_name, u.full_name AS sent_by_name
+    `SELECT o.id, o.kind, o.to_email, o.subject, o.body_text, o.sent_at, o.attachment_name, o.offer_id, u.full_name AS sent_by_name
        FROM lg_mail_outbox o LEFT JOIN users u ON u.id = o.sent_by WHERE o.org_id = $1 AND o.shipment_id = $2 ORDER BY o.sent_at DESC LIMIT 100`, [user.orgId, sid]) }
 }))
 
 // ── Maliyet sorgusu gönderme ────────────────────────────────────────────────
 // Kalkış ülkesindeki forwarder'lara SOP kalıbıyla sorgu. Her forwarder'a AYRI mail gider (birbirlerini görmezler).
 
-type Candidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; already_asked: boolean; in_origin: boolean }
+type Candidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; contacts: { name: string | null; email: string }[]; already_asked: boolean; in_origin: boolean }
 async function costCandidates(orgId: string, shipment: Row): Promise<Candidate[]> {
   const rows = await query<{ id: string; name: string; country: string | null; city: string | null; contacts: unknown; asked: boolean }>(
     `SELECT p.id, p.name, p.country, p.city, p.contacts,
@@ -481,7 +499,7 @@ async function costCandidates(orgId: string, shipment: Row): Promise<Candidate[]
        FROM lg_parties p WHERE p.org_id = $1 AND p.is_active AND 'forwarder' = ANY(p.roles) ORDER BY p.name`, [orgId, shipment.id])
   const pickups = await query<{ country: string | null }>('SELECT country FROM lg_pickups WHERE shipment_id = $1', [shipment.id])
   const origins = new Set([shipment.origin_country as string | null, ...pickups.map((p) => p.country)].map(countryKey).filter(Boolean))
-  return rows.map((p) => ({ id: p.id, name: p.name, country: p.country, city: p.city, emails: contactEmails(p.contacts), already_asked: p.asked,
+  return rows.map((p) => ({ id: p.id, name: p.name, country: p.country, city: p.city, emails: contactEmails(p.contacts), contacts: contactList(p.contacts), already_asked: p.asked,
     in_origin: origins.size > 0 && origins.has(countryKey(p.country)) }))
 }
 
@@ -513,14 +531,14 @@ router.post('/cost-request/send', handle(async ({ user, req }) => {
   for (const c of chosen as Candidate[]) {
     if (c.emails.length === 0) { results.push({ party_id: c.id, name: c.name, ok: false, to: [], error: 'E-posta adresi yok' }); continue }
     try {
-      await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(v.body) },
+      await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(personalizeGreeting(v.body, c.contacts)) },
         toRecipients: c.emails.map((address) => ({ emailAddress: { address } })) } })
       // Aynı iş + taraf için bekleyen sorgu kaydı yoksa açılır; yanıt gelince tutar bu kayda girilir.
       await query(
         `INSERT INTO lg_cost_quotes (shipment_id, party_id, kind, status, created_by)
          SELECT $1, $2, 'airfreight', 'requested', $3 WHERE NOT EXISTS (SELECT 1 FROM lg_cost_quotes WHERE shipment_id = $1 AND party_id = $2 AND kind = 'airfreight')`, [s.id, c.id, user.userId])
       await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, party_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,'cost_request',$5,$6,$7,$8)`,
-        [user.orgId, account.id, s.id, c.id, c.emails.join(', '), v.subject, v.body, user.userId])
+        [user.orgId, account.id, s.id, c.id, c.contacts.map((x) => (x.name ? `${x.name} <${x.email}>` : x.email)).join(', '), v.subject, personalizeGreeting(v.body, c.contacts), user.userId])
       results.push({ party_id: c.id, name: c.name, ok: true, to: c.emails })
     } catch (e) {
       results.push({ party_id: c.id, name: c.name, ok: false, to: c.emails, error: e instanceof HttpError ? [e.message, ...(e.details ?? [])].join(' · ').slice(0, 300) : 'Gönderilemedi' })
@@ -693,6 +711,41 @@ async function detectCostReplies(orgId: string): Promise<number> {
   return n
 }
 
+/** Ham okumadan öneri: işin ücrete esas ağırlığı, toplama adresi sayısı ve kuruluşun öğrettiği kurallarla kodda hesaplanır. */
+async function feeRulesOf(orgId: string): Promise<FeeRules> {
+  const rows = await query<{ unit_key: string; basis: FeeBasis }>('SELECT unit_key, basis FROM lg_fee_rules WHERE org_id = $1', [orgId])
+  return Object.fromEntries(rows.map((r) => [r.unit_key, r.basis]))
+}
+async function suggestionFor(orgId: string, shipmentId: string, raw: unknown, rules?: FeeRules): Promise<CostSuggestion> {
+  const d = await loadShipment(orgId, shipmentId)
+  return costFromExtraction(raw, { chargeableKg: d.weight.chargeable_kg > 0 ? d.weight.chargeable_kg : null, suppliers: Math.max(1, d.pickups.length), rules: rules ?? await feeRulesOf(orgId) })
+}
+
+router.get('/fee-rules', handle(async ({ user }) => ({ rules: await feeRulesOf(user.orgId) })))
+
+/**
+ * "Öğretme": bir birim metninin neye göre çarpılacağını kaydeder ve bekleyen tüm önerileri ham okumadan yeniden hesaplar.
+ * Yeniden okuma yapılmaz; token harcanmaz.
+ */
+router.put('/fee-rules', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  if (typeof b.unit !== 'string' || b.unit.length > 60) throw new HttpError(400, 'Girdi geçersiz', ['Birim metni gerekli'])
+  const key = unitKey(b.unit)
+  const basis = b.basis
+  if (typeof basis !== 'string' || !(FEE_BASES as readonly string[]).includes(basis)) throw new HttpError(400, 'Girdi geçersiz', ['Dayanak geçersiz'])
+  // "belirsiz" seçmek öğretilen kuralı kaldırır; yerleşik kural geri gelir.
+  if (basis === 'unknown') await query('DELETE FROM lg_fee_rules WHERE org_id = $1 AND unit_key = $2', [user.orgId, key])
+  else await query(`INSERT INTO lg_fee_rules (org_id, unit_key, basis, updated_by) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (org_id, unit_key) DO UPDATE SET basis = EXCLUDED.basis, updated_by = EXCLUDED.updated_by, updated_at = now()`, [user.orgId, key, basis, user.userId])
+  const rules = await feeRulesOf(user.orgId)
+  const open_ = await query<{ id: string; shipment_id: string; cost_raw: unknown }>(
+    `SELECT m.id, m.shipment_id, m.cost_raw FROM lg_mail_messages m JOIN lg_cost_quotes q ON q.id = m.quote_id
+      WHERE m.org_id = $1 AND m.cost_raw IS NOT NULL AND m.shipment_id IS NOT NULL AND q.status = 'requested'`, [user.orgId])
+  for (const m of open_) await query('UPDATE lg_mail_messages SET cost_suggestion = $2::jsonb WHERE id = $1', [m.id, JSON.stringify(await suggestionFor(user.orgId, m.shipment_id, m.cost_raw, rules))])
+  console.log('[mail] ücret kuralı', JSON.stringify(key), '→', basis, 'yapan', user.userId, 'yeniden hesaplanan', open_.length)
+  return { rules, recomputed: open_.length }
+}))
+
 /** Maliyet yanıtını OpenAI'ye okutur, öneriyi mailin üzerine yazar. Bütçe sınırı ve harcama kaydı iş taslağıyla aynıdır. */
 async function readCost(orgId: string, userId: string | null, messageId: string): Promise<{ suggestion: CostSuggestion; usage: ReturnType<typeof usageFrom>; cost_usd: number | null }> {
   const m = await queryOne<{ id: string; subject: string | null; from_email: string | null; body_text: string | null; shipment_id: string | null; quote_id: string | null }>(
@@ -736,9 +789,8 @@ async function readCost(orgId: string, userId: string | null, messageId: string)
   if (choice?.message?.refusal) throw new HttpError(502, 'Model bu maili işlemeyi reddetti')
   let parsed: unknown
   try { parsed = JSON.parse(choice?.message?.content ?? '') } catch { throw new HttpError(502, 'Modelin yanıtı okunamadı; yeniden deneyin') }
-  const d = await loadShipment(orgId, m.shipment_id)
-  const suggestion = costFromExtraction(parsed, d.weight.chargeable_kg > 0 ? d.weight.chargeable_kg : null)
-  await query('UPDATE lg_mail_messages SET cost_suggestion = $2::jsonb, cost_read_at = now(), extracted_at = now(), extracted_by = $3 WHERE id = $1', [m.id, JSON.stringify(suggestion), userId])
+  const suggestion = await suggestionFor(orgId, m.shipment_id, parsed)
+  await query('UPDATE lg_mail_messages SET cost_raw = $4::jsonb, cost_suggestion = $2::jsonb, cost_read_at = now(), extracted_at = now(), extracted_by = $3 WHERE id = $1', [m.id, JSON.stringify(suggestion), userId, JSON.stringify(parsed)])
   console.log('[mail] maliyet yanıtı okundu', m.id, JSON.stringify(usage), userId ? `yapan ${userId}` : 'otomatik')
   return { suggestion, usage, cost_usd: cost }
 }
@@ -751,8 +803,24 @@ router.post('/messages/:id/read-cost', handle(async ({ user, req }) => {
 /** Eşitleme sonrası: yanıtları eşle; ayar açıksa okunmamış yanıtları (tur başına en çok 5) kendiliğinden okut. */
 async function afterSyncCosts(orgId: string): Promise<void> {
   await detectCostReplies(orgId)
+  await detectOfferReplies(orgId)
+  await detectBookingReplies(orgId)
   const l = await queryOne<{ auto_read_costs: boolean }>('SELECT auto_read_costs FROM lg_llm_settings WHERE org_id = $1', [orgId])
   if (!l?.auto_read_costs) return
+  // Rezervasyon teyitleri (tur başına en çok 5): okunur ve rezervasyon kaydına işlenir.
+  const confirms = await query<{ id: string }>(
+    `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND booking_reply AND booking_read_at IS NULL AND removed_at IS NULL ORDER BY received_at LIMIT 5`, [orgId])
+  for (const t of confirms) {
+    try { await readBookingConfirm(orgId, null, t.id) }
+    catch (e) { console.warn('[mail] otomatik rezervasyon teyidi okuma başarısız', t.id, e instanceof Error ? e.message : e); if (e instanceof HttpError && e.status === 409) break }
+  }
+  // Müşterinin teklif yanıtları (tur başına en çok 5).
+  const replies = await query<{ id: string }>(
+    `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND offer_id IS NOT NULL AND offer_reply_read_at IS NULL AND removed_at IS NULL ORDER BY received_at LIMIT 5`, [orgId])
+  for (const t of replies) {
+    try { await readOfferReply(orgId, null, t.id) }
+    catch (e) { console.warn('[mail] otomatik teklif yanıtı okuma başarısız', t.id, e instanceof Error ? e.message : e); if (e instanceof HttpError && e.status === 409) break }
+  }
   const todo = await query<{ id: string }>(
     `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND quote_id IS NOT NULL AND cost_read_at IS NULL AND removed_at IS NULL ORDER BY received_at LIMIT 5`, [orgId])
   for (const t of todo) {
@@ -764,5 +832,280 @@ async function afterSyncCosts(orgId: string): Promise<void> {
     }
   }
 }
+
+// ── Onaylanan teklifi müşteriye gönderme ────────────────────────────────────
+// Teklif yalnız "onaylandı" durumundayken ve bir kullanıcı gönder dediğinde gider; talep mailinin yanıtı olarak, aynı zincirde.
+
+type OfferRow = { id: string; shipment_id: string; status: string; version: number; body_text: string; reference: string }
+async function offerForSend(orgId: string, id: string | undefined): Promise<OfferRow> {
+  if (!UUID_RE.test(id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  const o = await queryOne<OfferRow>(
+    `SELECT o.id, o.shipment_id, o.status, o.version, o.body_text, s.reference FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE o.id = $1 AND s.org_id = $2`, [id, orgId])
+  if (!o) throw new HttpError(404, 'Teklif bulunamadı')
+  return o
+}
+/** Müşterinin talep maili: işe bağlı, forwarder yanıtı olmayan, kutuda duran en eski mail. Teklif buna yanıt olarak gider. */
+async function requestMailOf(orgId: string, shipmentId: string): Promise<(ReplySource & { shipment_id: string }) | null> {
+  const m = await queryOne<ReplySource>(
+    `SELECT id, subject, from_name, from_email, body_preview, body_text, received_at, cc_emails, provider_message_id, shipment_id, replied_at, removed_at
+       FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND removed_at IS NULL AND from_email IS NOT NULL
+      ORDER BY received_at ASC NULLS LAST LIMIT 1`, [orgId, shipmentId])
+  return m as (ReplySource & { shipment_id: string }) | null
+}
+
+router.get('/offers/:id/send-preview', handle(async ({ user, req }) => {
+  const o = await offerForSend(user.orgId, req.params.id)
+  const m = await requestMailOf(user.orgId, o.shipment_id)
+  const a = await accountOf(user.orgId)
+  const reason = !a?.refresh_token_enc ? 'Posta kutusu bağlı değil' : !m ? 'Bu işe bağlı bir müşteri maili yok; teklifi kendi postanızdan gönderin' : null
+  return { can_send: !reason, reason, to: m ? { name: m.from_name, email: m.from_email } : null, cc: m?.cc_emails ?? [], subject: m ? replySubject(m.subject, o.reference) : null }
+}))
+
+router.post('/offers/:id/send', handle(async ({ user, req }) => {
+  const o = await offerForSend(user.orgId, req.params.id)
+  if (o.status !== 'approved') throw new HttpError(409, 'Yalnız onaylanmış teklif gönderilebilir; sayfayı yenileyin')
+  if (!o.body_text.trim()) throw new HttpError(409, 'Teklif metni boş')
+  const m = await requestMailOf(user.orgId, o.shipment_id)
+  if (!m) throw new HttpError(409, 'Bu işe bağlı bir müşteri maili yok; teklifi kendi postanızdan gönderin')
+  const replyAll = (req.body as Row | undefined)?.reply_all === true && (m.cc_emails ?? []).length > 0
+  const subject = replySubject(m.subject, o.reference)
+  const { token, account } = await accessTokenFor(user.orgId)
+  const quoted = m.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader(m)}</div>${textToHtml(m.body_text.slice(0, 20_000))}` : ''
+  await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(m.provider_message_id)}/${replyAll ? 'replyAll' : 'reply'}`, {
+    message: { subject, body: { contentType: 'html', content: `${textToHtml(o.body_text)}${quoted}` } },
+  })
+  const to = replyAll ? [m.from_email, ...m.cc_emails].join(', ') : m.from_email
+  await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, reply_to_id, offer_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,$5,'offer',$6,$7,$8,$9)`,
+    [user.orgId, account.id, o.shipment_id, m.id, o.id, to, subject, o.body_text, user.userId])
+  // Mail gitti; teklif "gönderildi" durumuna alınır. Bu adım başarısız olursa mail geri alınamaz, kullanıcıya söylenir.
+  let marked = true
+  try { await applyOfferTransition(user, o.id, 'mark_sent', null) } catch (e) { marked = false; console.error('[mail] teklif gönderildi ama durum güncellenemedi', o.id, e instanceof Error ? e.message : e) }
+  console.log('[mail] teklif gönderildi', o.reference, `v${o.version}`, 'yapan', user.userId)
+  return { sent: true, to, marked }
+}))
+
+// ── Müşterinin teklife yanıtı ───────────────────────────────────────────────
+
+/**
+ * Gönderilmiş tekliflere gelen müşteri yanıtlarını eşler (yapay zekâsız): mail işe bağlı, teklif gönderildikten sonra gelmiş
+ * ve göndereni teklifin alıcısı (ya da ilk talep mailinin göndereni) ise o teklife bağlanır.
+ */
+async function detectOfferReplies(orgId: string): Promise<number> {
+  const sent = await query<{ id: string; shipment_id: string; sent_at: Date | null; to_email: string | null; requester: string | null }>(
+    `SELECT o.id, o.shipment_id, o.sent_at,
+            (SELECT string_agg(x.to_email, ',') FROM lg_mail_outbox x WHERE x.offer_id = o.id) AS to_email,
+            (SELECT m.from_email FROM lg_mail_messages m WHERE m.shipment_id = o.shipment_id AND m.quote_id IS NULL AND m.removed_at IS NULL ORDER BY m.received_at ASC NULLS LAST LIMIT 1) AS requester
+       FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE s.org_id = $1 AND o.status = 'sent'`, [orgId])
+  let n = 0
+  for (const o of sent) {
+    if (!o.sent_at) continue
+    const mails = await query<{ id: string; from_email: string | null }>(
+      `SELECT id, from_email FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND offer_id IS NULL AND quote_id IS NULL AND removed_at IS NULL AND received_at > $3`,
+      [orgId, o.shipment_id, o.sent_at])
+    for (const m of mails) {
+      if (!isOfferRecipient(m.from_email, [o.to_email, o.requester])) continue
+      await query('UPDATE lg_mail_messages SET offer_id = $2 WHERE id = $1', [m.id, o.id])
+      await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Müşteri teklife yanıt verdi; Teklif sekmesinden inceleyin' WHERE id = $1`, [o.shipment_id])
+      n += 1
+    }
+  }
+  return n
+}
+
+/** Ortak OpenAI çağrısı: bütçe denetimi, akıl yürütme alanı desteklenmiyorsa yeniden deneme, harcama kaydı. Ayrıştırılmış JSON döner. */
+async function llmJson(orgId: string, userId: string | null, mail: { id: string; subject: string | null; body_text: string | null }, purpose: string,
+  build: (model: string, opts: { reasoningEffort: boolean }) => unknown): Promise<{ parsed: unknown; usage: ReturnType<typeof usageFrom>; cost_usd: number | null }> {
+  const l = await llmOf(orgId)
+  const key = l ? open(l.api_key_enc, jwtSecret()) : null
+  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; E-posta sayfasından API anahtarını girin')
+  const budgetUsd = Number(l.monthly_budget_usd)
+  const spent = (await llmSpend(orgId)).month_cost
+  const allow = budgetAllows(spent, worstCaseCostUsd(mail, pricesOf(l)), budgetUsd)
+  if (allow.ok === false) throw new HttpError(409, allow.reason === 'no_price' ? 'Model için birim fiyat girilmemiş; okuma yapılmadı' : `Aylık yapay zekâ bütçesi doldu (${spent.toFixed(2)} $ / ${budgetUsd.toFixed(2)} $)`)
+  type Reply = { choices?: { message?: { content?: string; refusal?: string }; finish_reason?: string }[]; usage?: unknown; error?: { message?: string; code?: string; param?: string } }
+  async function call(reasoningEffort: boolean): Promise<{ res: globalThis.Response; j: Reply }> {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 60_000)
+    try {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', { method: 'POST', signal: ctrl.signal,
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(build(l!.model, { reasoningEffort })) })
+      return { res, j: (await res.json().catch(() => ({}))) as Reply }
+    } catch (e) {
+      throw new HttpError(502, (e as Error)?.name === 'AbortError' ? 'OpenAI 60 saniyede yanıt vermedi' : 'OpenAI\'ye ulaşılamadı')
+    } finally { clearTimeout(timer) }
+  }
+  let { res, j } = await call(true)
+  if (res.status === 400 && /reasoning_effort/.test(`${j.error?.param ?? ''} ${j.error?.message ?? ''}`)) ({ res, j } = await call(false))
+  if (!res.ok) {
+    const msg = String(j.error?.message ?? '').replace(/sk-[A-Za-z0-9_\-*]+/g, 'sk-…').slice(0, 300)
+    throw new HttpError(502, res.status === 401 ? 'OpenAI anahtarı reddetti' : res.status === 429 ? 'OpenAI kotası veya hız sınırı aşıldı' : 'OpenAI isteği başarısız', [String(j.error?.code ?? res.status), msg].filter(Boolean))
+  }
+  const usage = usageFrom(j.usage)
+  const cost = costUsd(usage, pricesOf(l))
+  await query(
+    `INSERT INTO lg_llm_usage (org_id, user_id, mail_message_id, purpose, model, input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [orgId, userId, mail.id, purpose, l.model, usage.input, usage.cached, usage.output, usage.reasoning, cost])
+  const choice = j.choices?.[0]
+  if (choice?.finish_reason === 'length') throw new HttpError(502, 'Model yanıtı çıktı sınırına takıldı')
+  if (choice?.message?.refusal) throw new HttpError(502, 'Model bu maili işlemeyi reddetti')
+  try { return { parsed: JSON.parse(choice?.message?.content ?? ''), usage, cost_usd: cost } } catch { throw new HttpError(502, 'Modelin yanıtı okunamadı; yeniden deneyin') }
+}
+
+/** Müşteri yanıtını OpenAI'ye okutur; kararı öneri olarak mailin üzerine yazar. Teklifin durumuna dokunmaz. */
+async function readOfferReply(orgId: string, userId: string | null, messageId: string): Promise<{ reply: OfferReply; cost_usd: number | null }> {
+  const m = await queryOne<{ id: string; subject: string | null; from_email: string | null; body_text: string | null; offer_id: string | null }>(
+    'SELECT id, subject, from_email, body_text, offer_id FROM lg_mail_messages WHERE id = $1 AND org_id = $2', [messageId, orgId])
+  if (!m) throw new HttpError(404, 'Mail bulunamadı')
+  if (!m.offer_id) throw new HttpError(409, 'Bu mail bir teklifin yanıtı olarak eşleşmedi')
+  if (!m.body_text) throw new HttpError(409, 'Mailin okunabilir içeriği yok')
+  const o = await queryOne<{ total: string; currency: string; has_at_cost: boolean }>('SELECT total, currency, has_at_cost FROM lg_offers WHERE id = $1', [m.offer_id])
+  if (!o) throw new HttpError(404, 'Teklif bulunamadı')
+  const offer = { total: Number(o.total), currency: o.currency, has_at_cost: o.has_at_cost }
+  const r = await llmJson(orgId, userId, m, 'offer_reply', (model, opts) => buildOfferReplyRequest(model, m, offer, opts))
+  const reply = offerReplyFromExtraction(r.parsed, offer)
+  await query('UPDATE lg_mail_messages SET offer_reply = $2::jsonb, offer_reply_read_at = now(), extracted_at = now(), extracted_by = $3 WHERE id = $1', [m.id, JSON.stringify(reply), userId])
+  console.log('[mail] teklif yanıtı okundu', m.id, reply.decision, JSON.stringify(r.usage), userId ? `yapan ${userId}` : 'otomatik')
+  return { reply, cost_usd: r.cost_usd }
+}
+
+router.post('/messages/:id/read-offer-reply', handle(async ({ user, req }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  return readOfferReply(user.orgId, user.userId, req.params.id)
+}))
+
+// ── Rezervasyon talebi ──────────────────────────────────────────────────────
+// Müşteri teklifi onayladıktan sonra, seçilen havayolu maliyetinin forwarder'ına gider; forwarder'ın fiyat mailine yanıt olarak (aynı zincir).
+
+async function bookingDraft(orgId: string, userId: string, shipmentId: string) {
+  const s = await shipmentOf(orgId, shipmentId)
+  const accepted = await queryOne<{ id: string }>(`SELECT id FROM lg_offers WHERE shipment_id = $1 AND status = 'accepted' LIMIT 1`, [s.id])
+  const q = await queryOne<{ id: string; party_id: string; party_name: string; contacts: unknown; carrier: string | null; routing: string | null; transit_time: string | null; rate_per_kg: string | null; amount: string | null; currency: string; chargeable_kg: string | null }>(
+    `SELECT q.id, q.party_id, p.name AS party_name, p.contacts, q.carrier, q.routing, q.transit_time, q.rate_per_kg, q.amount, q.currency, q.chargeable_kg
+       FROM lg_cost_quotes q JOIN lg_parties p ON p.id = q.party_id WHERE q.shipment_id = $1 AND q.kind = 'airfreight' AND q.selected AND q.status = 'received' LIMIT 1`, [s.id])
+  const a = await accountOf(orgId)
+  const sentBefore = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' ORDER BY sent_at DESC LIMIT 1`, [s.id])
+  const reason = !a?.refresh_token_enc ? 'Posta kutusu bağlı değil' : !accepted ? 'Müşteri teklifi henüz onaylamadı' : !q ? 'Seçili bir havayolu maliyeti yok' : null
+  if (!q) return { can_send: false, reason, quote: null, mail: null, contacts: [], subject: null, body: null, party: null, already_sent_at: sentBefore?.sent_at ?? null, shipment: s }
+  // Forwarder'ın fiyat maili: yanıt bunun zincirine eklenir ve ağırlık kademesi bilgisi buradan okunur.
+  const mail = await queryOne<{ id: string; subject: string | null; provider_message_id: string; cost_suggestion: { weight_break?: string | null } | null; body_text: string | null; from_name: string | null; from_email: string | null; received_at: Date | null }>(
+    `SELECT id, subject, provider_message_id, cost_suggestion, body_text, from_name, from_email, received_at FROM lg_mail_messages
+      WHERE quote_id = $1 AND removed_at IS NULL ORDER BY received_at DESC NULLS LAST LIMIT 1`, [q.id])
+  const contacts = contactList(q.contacts)
+  const who = await queryOne<{ full_name: string; org_name: string }>('SELECT u.full_name, o.name AS org_name FROM users u JOIN organizations o ON o.id = u.org_id WHERE u.id = $1', [userId])
+  const c = await contextOf(s)
+  const body = renderBookingRequest({
+    reference: c.reference, contact_name: contacts.length === 1 ? contacts[0].name : null, carrier: q.carrier, routing: q.routing, transit_time: q.transit_time,
+    rate_per_kg: q.rate_per_kg == null ? null : Number(q.rate_per_kg), amount: q.amount == null ? null : Number(q.amount), currency: q.currency,
+    chargeable_kg: q.chargeable_kg == null ? c.chargeable_kg : Number(q.chargeable_kg), package_lines: c.package_lines, pickup_lines: c.pickup_lines, ready_line: c.ready_line,
+    deadline: c.deadline ?? c.vessel_eta, dest_airport: c.dest_airport, weight_break: mail?.cost_suggestion?.weight_break ?? null, sender_name: who?.full_name ?? '', org_name: who?.org_name ?? '',
+  })
+  const subject = mail ? replySubject(mail.subject, c.reference) : `${c.reference} // Booking request // ${c.origin ?? ''} - ${c.dest_airport ?? ''}`.trim()
+  return { can_send: !reason && contacts.length > 0, reason: reason ?? (contacts.length === 0 ? 'Forwarder\'ın e-posta adresi yok; Taraflar sayfasından ekleyin' : null),
+    quote: q, mail, contacts, subject, body, party: { id: q.party_id, name: q.party_name }, already_sent_at: sentBefore?.sent_at ?? null, shipment: s }
+}
+
+router.get('/booking-request/preview', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  const d = await bookingDraft(user.orgId, user.userId, sid)
+  return { can_send: d.can_send, reason: d.reason, party: d.party, contacts: d.contacts, subject: d.subject, body: d.body, already_sent_at: d.already_sent_at, in_thread: !!d.mail }
+}))
+
+router.post('/booking-request/send', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  const sid = typeof b.shipment_id === 'string' ? b.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  const v = validateReply({ subject: b.subject, body: b.body })
+  if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
+  const d = await bookingDraft(user.orgId, user.userId, sid)
+  if (!d.can_send || !d.quote) throw new HttpError(409, d.reason ?? 'Rezervasyon talebi gönderilemez')
+  if (d.already_sent_at && b.again !== true) throw new HttpError(409, 'Bu iş için rezervasyon talebi daha önce gönderildi')
+  const { token, account } = await accessTokenFor(user.orgId)
+  const to = d.contacts.map((x) => x.email)
+  if (d.mail) {
+    const quoted = d.mail.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader({ ...d.mail, cc_emails: [] } as unknown as ReplySource)}</div>${textToHtml(d.mail.body_text.slice(0, 20_000))}` : ''
+    await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(d.mail.provider_message_id)}/reply`, { message: { subject: v.subject, body: { contentType: 'html', content: `${textToHtml(v.body)}${quoted}` } } })
+  } else {
+    await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(v.body) }, toRecipients: to.map((address) => ({ emailAddress: { address } })) } })
+  }
+  const toText = d.mail?.from_email ?? to.join(', ')
+  await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, party_id, reply_to_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,$5,'booking_request',$6,$7,$8,$9)`,
+    [user.orgId, account.id, d.shipment.id, d.quote.party_id, d.mail?.id ?? null, toText, v.subject, v.body, user.userId])
+  await query(`UPDATE lg_shipments SET waiting_on = 'external', next_step = 'Forwarder''dan rezervasyon teyidi bekleniyor (uçuş, toplama tarihi, MAWB)' WHERE id = $1 AND stage = 'rezervasyon'`, [d.shipment.id])
+  console.log('[mail] rezervasyon talebi gönderildi', d.shipment.reference, d.party?.name, 'yapan', user.userId)
+  return { sent: true, to: toText }
+}))
+
+// ── Forwarder'ın rezervasyon teyidi ─────────────────────────────────────────
+
+/** Rezervasyon talebi gönderilmiş işlerde, talebin gittiği forwarder'dan sonradan gelen mailleri işaretler (yapay zekâsız). */
+async function detectBookingReplies(orgId: string): Promise<number> {
+  const reqs = await query<{ shipment_id: string; sent_at: Date; contacts: unknown; to_email: string | null }>(
+    `SELECT DISTINCT ON (o.shipment_id) o.shipment_id, o.sent_at, p.contacts, o.to_email
+       FROM lg_mail_outbox o LEFT JOIN lg_parties p ON p.id = o.party_id WHERE o.org_id = $1 AND o.kind = 'booking_request' AND o.shipment_id IS NOT NULL ORDER BY o.shipment_id, o.sent_at ASC`, [orgId])
+  let n = 0
+  for (const r of reqs) {
+    const emails = [...new Set([...contactEmails(r.contacts), ...(r.to_email ?? '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => x.includes('@'))])]
+    const mails = await query<{ id: string; from_email: string | null }>(
+      `SELECT id, from_email FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND NOT booking_reply AND offer_id IS NULL AND removed_at IS NULL AND received_at > $3`, [orgId, r.shipment_id, r.sent_at])
+    for (const m of mails) {
+      if (!matchQuoteSender(m.from_email, [{ quote_id: 'x', emails }])) continue
+      await query('UPDATE lg_mail_messages SET booking_reply = true WHERE id = $1', [m.id])
+      await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Forwarder rezervasyon talebine yanıt verdi; Operasyon sekmesinden inceleyin' WHERE id = $1 AND stage = 'rezervasyon'`, [r.shipment_id])
+      n += 1
+    }
+  }
+  return n
+}
+
+/**
+ * Teyidi OpenAI'ye okutur ve rezervasyon kaydındaki BOŞ alanlara yazar (elle girilmiş değerin üzerine yazmaz).
+ * Aşama değiştirmez: "Rezervasyon alındı" adımını kullanıcı ekler.
+ */
+async function readBookingConfirm(orgId: string, userId: string | null, messageId: string): Promise<{ confirm: BookingConfirm; applied: string[]; cost_usd: number | null }> {
+  const m = await queryOne<{ id: string; subject: string | null; from_email: string | null; body_text: string | null; shipment_id: string | null; booking_reply: boolean; received_at: Date | null }>(
+    'SELECT id, subject, from_email, body_text, shipment_id, booking_reply, received_at FROM lg_mail_messages WHERE id = $1 AND org_id = $2', [messageId, orgId])
+  if (!m) throw new HttpError(404, 'Mail bulunamadı')
+  if (!m.booking_reply || !m.shipment_id) throw new HttpError(409, 'Bu mail bir rezervasyon talebinin yanıtı olarak eşleşmedi')
+  if (!m.body_text) throw new HttpError(409, 'Mailin okunabilir içeriği yok')
+  const r = await llmJson(orgId, userId, m, 'booking_confirm', (model, opts) => buildBookingConfirmRequest(model, { ...m, received_at: m.received_at ? new Date(m.received_at).toISOString() : null }, opts))
+  const confirm = bookingFromExtraction(r.parsed)
+  const cur = await queryOne<BookingFields>('SELECT mawb, hawb, carrier, flight_no, flight_date::text AS flight_date, routing, notes FROM lg_bookings WHERE shipment_id = $1', [m.shipment_id])
+  const patch = bookingPatch(confirm, cur)
+  const fwd = await queryOne<{ party_id: string | null }>(`SELECT party_id FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' ORDER BY sent_at DESC LIMIT 1`, [m.shipment_id])
+  if (patch.filled.length > 0 || !cur) {
+    const v = patch.values
+    await query(
+      `INSERT INTO lg_bookings (shipment_id, mode, forwarder_party_id, mawb, hawb, carrier, flight_no, flight_date, routing, notes, created_by)
+       VALUES ($1, 'air', $2, $3, $4, $5, $6, $7::date, $8, $9, $10)
+       ON CONFLICT (shipment_id) DO UPDATE SET forwarder_party_id = COALESCE(lg_bookings.forwarder_party_id, EXCLUDED.forwarder_party_id),
+         mawb = EXCLUDED.mawb, hawb = EXCLUDED.hawb, carrier = EXCLUDED.carrier, flight_no = EXCLUDED.flight_no, flight_date = EXCLUDED.flight_date, routing = EXCLUDED.routing, notes = EXCLUDED.notes`,
+      [m.shipment_id, fwd?.party_id ?? null, v.mawb, v.hawb, v.carrier, v.flight_no, v.flight_date, v.routing, v.notes, userId])
+  }
+  await query('UPDATE lg_mail_messages SET booking_confirm = $2::jsonb, booking_read_at = now(), booking_applied = $3, extracted_at = now(), extracted_by = $4 WHERE id = $1', [m.id, JSON.stringify(confirm), patch.filled, userId])
+  await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = $2 WHERE id = $1 AND stage = 'rezervasyon'`,
+    [m.shipment_id, confirm.declined ? 'Forwarder rezervasyon yapamadığını bildirdi; başka seçenek değerlendirin' : confirm.confirmed ? 'Rezervasyon teyidi Operasyon\'a işlendi; kontrol edip "Rezervasyon alındı" adımını ekleyin' : 'Forwarder yanıtladı ama rezervasyon henüz kesin değil; Operasyon sekmesinden inceleyin'])
+  console.log('[mail] rezervasyon teyidi okundu', m.id, JSON.stringify(patch.filled), userId ? `yapan ${userId}` : 'otomatik')
+  return { confirm, applied: patch.filled, cost_usd: r.cost_usd }
+}
+
+router.post('/messages/:id/read-booking', handle(async ({ user, req }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  return readBookingConfirm(user.orgId, user.userId, req.params.id)
+}))
+
+router.get('/booking-confirm', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  await shipmentOf(user.orgId, sid)
+  const reply = await queryOne<Row>(
+    `SELECT id AS message_id, from_email, received_at, body_preview AS preview, booking_read_at IS NOT NULL AS read, booking_confirm AS confirm, booking_applied AS applied
+       FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND booking_reply AND removed_at IS NULL ORDER BY received_at DESC NULLS LAST LIMIT 1`, [user.orgId, sid])
+  const requested = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' ORDER BY sent_at DESC LIMIT 1`, [sid])
+  // Müşteriye uçuş bilgisi, onun son mailine yanıt olarak gider.
+  const customer = await queryOne<{ id: string }>(
+    `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [user.orgId, sid])
+  return { reply: reply ?? null, requested_at: requested?.sent_at ?? null, customer_mail_id: customer?.id ?? null }
+}))
 
 export default router

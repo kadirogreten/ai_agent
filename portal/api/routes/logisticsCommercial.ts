@@ -136,7 +136,9 @@ router.delete('/quotes/:id', handle(async ({ user, req }) => {
 
 // ── Teklifler ───────────────────────────────────────────────────────────────
 const OFFER_SQL = `
-  SELECT o.*, cu.full_name AS created_by_name, au.full_name AS approved_by_name
+  SELECT o.*, cu.full_name AS created_by_name, au.full_name AS approved_by_name,
+         (SELECT json_build_object('message_id', m.id, 'received_at', m.received_at, 'from_email', m.from_email, 'preview', m.body_preview, 'read', m.offer_reply_read_at IS NOT NULL, 'reply', m.offer_reply)
+            FROM lg_mail_messages m WHERE m.offer_id = o.id AND m.removed_at IS NULL ORDER BY m.received_at DESC NULLS LAST LIMIT 1) AS customer_reply
     FROM lg_offers o LEFT JOIN users cu ON cu.id = o.created_by LEFT JOIN users au ON au.id = o.approved_by`
 
 function offerContext(c: RequestContext): OfferContext {
@@ -230,15 +232,13 @@ const FLOW: Record<OfferAction, { stage: string; waiting_on: string; next_step: 
   customer_reject: { stage: 'teklif', waiting_on: 'you', next_step: 'Müşteri teklifi reddetti; revize edin veya işi kapatın' },
 }
 
-router.post('/offers/:id/transition', handle(async ({ user, req }) => {
-  const cur = await offerOf(user.orgId, idParam(req))
-  const b = (req.body ?? {}) as Row
-  const action = b.action as OfferAction
+/** Teklif durum geçişi. Rota ve sistemden gönderim (mail) aynı kuralları kullanır. */
+export async function applyOfferTransition(user: { orgId: string; userId: string; role: string }, id: string, action: OfferAction, note: string | null): Promise<Row> {
+  const cur = await offerOf(user.orgId, id)
   if (!(OFFER_ACTIONS as readonly string[]).includes(action)) throw new HttpError(400, 'İşlem geçersiz')
   const t = OFFER_TRANSITIONS[action]
   if (t.adminOnly && user.role !== 'admin') throw new HttpError(403, 'Teklifi yalnız yönetici onaylayabilir')
   if (!t.from.includes(cur.status as OfferStatus)) throw new HttpError(409, 'Teklif bu işlem için uygun durumda değil; sayfayı yenileyin')
-  const note = typeof b.note === 'string' ? b.note.trim().slice(0, 1000) || null : null
   // Durum koşulu WHERE'de: aynı anda gelen iki istekten yalnız biri geçer.
   const upd = await queryOne(
     `UPDATE lg_offers SET status = $2,
@@ -252,7 +252,13 @@ router.post('/offers/:id/transition', handle(async ({ user, req }) => {
     [cur.id, t.to, action, user.userId, note, t.from])
   if (!upd) throw new HttpError(409, 'Teklif bu sırada değişti; sayfayı yenileyin')
   await setFlow(cur.shipment_id as string, FLOW[action])
-  return { offer: await queryOne<Row>(`${OFFER_SQL} WHERE o.id = $1`, [cur.id]) }
+  return (await queryOne<Row>(`${OFFER_SQL} WHERE o.id = $1`, [cur.id]))!
+}
+
+router.post('/offers/:id/transition', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  const note = typeof b.note === 'string' ? b.note.trim().slice(0, 1000) || null : null
+  return { offer: await applyOfferTransition(user, idParam(req), b.action as OfferAction, note) }
 }))
 
 // ── Onaylar ─────────────────────────────────────────────────────────────────

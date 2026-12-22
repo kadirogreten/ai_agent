@@ -6,8 +6,9 @@ import { ApiError, api, mailApi } from '@/lib/api'
 import { useAsync } from '@/lib/useAsync'
 import { fmtDate } from '@/lib/format'
 import type { CostQuote, ShipmentDetail } from '@/lib/types'
+import { FEE_BASES, FEE_BASIS_LABEL, type CostFee, type CostOption } from '@shared/costExtract'
 import CostRequestCard from './CostRequestCard'
-import { Button, Card, EmptyState, ErrorState, Loading, SectionTitle, StatusPill } from '@/design/ui'
+import { Button, Card, EmptyState, ErrorState, LinkButton, Loading, SectionTitle, StatusPill } from '@/design/ui'
 
 type Draft = { party_id: string; kind: QuoteKind; status: QuoteStatus; currency: Currency; amount: string; rate_per_kg: string; chargeable_kg: string
   carrier: string; routing: string; transit_time: string; valid_until: string; notes: string }
@@ -159,13 +160,16 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
     try { await fn(); q.reload(); onChanged() } catch (e) { setError(e instanceof ApiError ? [e.message, ...e.details].join(' · ') : 'İşlem başarısız') } finally { setBusy(null) }
   }
   // Forwarder yanıtındaki öneri formda dolu açılır; kullanıcı kontrol edip kaydedince maliyet kaydına yazılır.
-  const review = (x: CostQuote) => {
+  // opt verilirse fiyat tablosundaki o havayolu seçeneği, verilmezse mailde yazan toplam kullanılır.
+  const review = (x: CostQuote, opt?: CostOption) => {
     const g = x.reply?.suggestion
     if (!g) return
-    const note = [g.notes, ...g.uncertain].filter(Boolean).join(' · ')
-    setForm({ quote: { ...x, amount: g.amount, currency: (g.currency ?? x.currency), rate_per_kg: g.rate_per_kg, chargeable_kg: g.chargeable_kg ?? x.chargeable_kg,
-      carrier: g.carrier, routing: g.routing, transit_time: g.transit_time, valid_until: g.valid_until, notes: note || null } })
+    const note = [g.currency && !(CURRENCIES as readonly string[]).includes(g.currency) ? `Para birimi ${g.currency} listede yok; elle seçin` : null, !opt && g.includes?.length ? `All-in; kapsam: ${g.includes.join(', ')}` : null, opt?.breakdown ? `Hesap: ${opt.breakdown}` : null, opt?.frequency ? `Sefer: ${opt.frequency}` : null, g.notes, ...g.uncertain].filter(Boolean).join(' · ').slice(0, 900)
+    setForm({ quote: { ...x, amount: opt ? opt.total : g.amount, currency: ((CURRENCIES as readonly string[]).includes(g.currency ?? '') ? g.currency as Currency : x.currency), rate_per_kg: opt ? opt.rate_per_kg : g.rate_per_kg, chargeable_kg: g.chargeable_kg ?? x.chargeable_kg,
+      carrier: opt ? opt.carrier : g.carrier, routing: opt ? opt.routing : g.routing, transit_time: opt ? opt.transit_time : g.transit_time, valid_until: g.valid_until, notes: note || null } })
   }
+  // "Öğretme": bir birimin neye göre çarpılacağı seçilince kuruluş için hatırlanır ve toplamlar yeniden hesaplanır (token harcamaz).
+  const teach = (x: CostQuote, f: CostFee, basis: string) => act(x.id, () => mailApi.setFeeRule(f.unit ?? '', basis))
   const readReply = (x: CostQuote) => act(x.id, () => mailApi.readCost(x.reply!.message_id))
   const toggle = (x: CostQuote) => act(x.id, () => api.updateQuote(x.id, { ...x, selected: !x.selected }))
   const remove = (x: CostQuote) => { if (window.confirm(`${x.party.name} · ${QUOTE_KIND_LABEL[x.kind]} maliyet kaydı silinsin mi?`)) void act(x.id, () => api.deleteQuote(x.id)) }
@@ -208,7 +212,48 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                               <span className="font-semibold">Yanıt geldi{x.reply.from_email ? ` · ${x.reply.from_email}` : ''}{x.reply.received_at ? ` · ${fmtDate(x.reply.received_at)}` : ''}</span>
                               {x.reply.suggestion ? (
                                 x.reply.suggestion.declined ? <span>Forwarder fiyat veremeyeceğini yazmış görünüyor.</span>
-                                  : x.reply.suggestion.has_price ? <span>Okunan: <strong>{money(x.reply.suggestion.amount, x.reply.suggestion.currency ?? x.currency)}</strong>{x.reply.suggestion.amount_computed ? ' (hesaplandı)' : ''}{x.reply.suggestion.rate_per_kg != null ? ` · ${x.reply.suggestion.rate_per_kg}/kg` : ''}{x.reply.suggestion.carrier ? ` · ${x.reply.suggestion.carrier}` : ''}</span>
+                                  : (x.reply.suggestion.options ?? []).length > 0 ? (
+                                    <span className="flex flex-col gap-1.5">
+                                      <span className="text-ink-2">Mailde {x.reply.suggestion.options.length} seçenek var. Toplamlar {x.reply.suggestion.chargeable_kg ?? '?'} kg üzerinden sistemde hesaplandı (navlun + yakıt + hat ücretleri + diğer ücretler).</span>
+                                      <span className="overflow-x-auto">
+                                        <table className="w-full min-w-[460px] border-collapse text-[12.5px]">
+                                          <thead><tr className="text-left text-ink-3"><th scope="col" className="py-1 pr-3 font-medium">Havayolu</th><th scope="col" className="py-1 pr-3 font-medium">Rota · süre</th><th scope="col" className="py-1 pr-3 text-right font-medium">kg ücreti</th><th scope="col" className="py-1 pr-3 text-right font-medium">Toplam</th><th scope="col" className="py-1"><span className="sr-only">Seç</span></th></tr></thead>
+                                          <tbody>{x.reply.suggestion.options.map((o, i) => (
+                                            <tr key={i} className="border-t border-brand-100 align-top">
+                                              <td className="py-1.5 pr-3 font-semibold">{o.carrier ?? '—'}</td>
+                                              <td className="py-1.5 pr-3 text-ink-2">{[o.routing, o.transit_time].filter(Boolean).join(' · ') || '—'}{o.frequency ? <span className="block text-ink-3">Sefer: {o.frequency}</span> : null}</td>
+                                              <td className="whitespace-nowrap py-1.5 pr-3 text-right tabular-nums">{o.rate_per_kg ?? '—'}{o.fsc_per_kg != null ? ` + ${o.fsc_per_kg}` : ''}</td>
+                                              <td className="whitespace-nowrap py-1.5 pr-3 text-right font-semibold tabular-nums" title={o.breakdown}>{money(o.total, x.reply!.suggestion!.currency ?? x.currency)}</td>
+                                              <td className="py-1"><button type="button" disabled={o.total == null} onClick={() => review(x, o)} className="cursor-pointer rounded-md border border-brand bg-surface px-2 py-1 text-[12px] font-semibold text-brand disabled:opacity-40">Kullan</button></td>
+                                            </tr>))}</tbody>
+                                        </table>
+                                      </span>
+                                      {x.reply.suggestion.uncertain.map((u) => <span key={u} className="text-warn">{u}</span>)}
+                                      {(() => {
+                                        const g = x.reply!.suggestion!
+                                        const seen = new Set<string>()
+                                        const fees = [...(g.common_fees ?? []), ...g.options.flatMap((o) => o.fees ?? [])].filter((f) => f.unit_key !== undefined && !seen.has(`${f.label}|${f.unit_key}`) && !!seen.add(`${f.label}|${f.unit_key}`))
+                                        if (fees.length === 0) return null
+                                        return (
+                                          <details className="rounded-md border border-brand-100 bg-surface px-2.5 py-1.5" open={fees.some((f) => f.basis === 'unknown')}>
+                                            <summary className="cursor-pointer text-[12.5px] font-semibold">Ücret kalemleri ve neye göre çarpıldıkları ({fees.length})</summary>
+                                            <span className="mt-1.5 flex flex-col gap-1">
+                                              {fees.map((f) => (
+                                                <label key={`${f.label}|${f.unit_key}`} className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                                                  <span><strong className="font-medium">{f.label}</strong> <span className="tabular-nums">{f.amount}</span> <span className="text-ink-3">{f.unit ?? '(birim yazılmamış)'}</span></span>
+                                                  <select aria-label={`${f.label} neye göre çarpılsın`} className={`field h-8 w-auto py-0 text-[12.5px] ${f.basis === 'unknown' ? 'border-warn' : ''}`} value={f.basis} disabled={busy === x.id} onChange={(e) => teach(x, f, e.target.value)}>
+                                                    {FEE_BASES.map((b) => <option key={b} value={b}>{FEE_BASIS_LABEL[b]}</option>)}
+                                                  </select>
+                                                </label>
+                                              ))}
+                                              <span className="text-[12px] text-ink-3">Bir seçimi değiştirdiğinizde aynı birim yazan tüm ücretler için hatırlanır ve toplamlar yeniden hesaplanır. Tedarikçi başına ücretler {g.suppliers ?? 1} toplama adresiyle çarpılır.</span>
+                                            </span>
+                                          </details>
+                                        )
+                                      })()}
+                                    </span>
+                                  )
+                                  : x.reply.suggestion.has_price ? <span>Okunan: <strong>{x.reply.suggestion.amount?.toLocaleString('tr-TR')} {x.reply.suggestion.currency ?? x.currency}</strong>{x.reply.suggestion.amount_computed ? ' (hesaplandı)' : ' (mailde yazan toplam)'}{x.reply.suggestion.includes?.length ? <span className="block text-ink-2">Kapsam: {x.reply.suggestion.includes.join(' · ')}</span> : null}{(x.reply.suggestion.uncertain ?? []).map((u) => <span key={u} className="block text-warn">{u}</span>)}{x.reply.suggestion.rate_per_kg != null ? ` · ${x.reply.suggestion.rate_per_kg}/kg` : ''}{x.reply.suggestion.carrier ? ` · ${x.reply.suggestion.carrier}` : ''}</span>
                                   : <span>Mailde fiyat bulunamadı; maili açıp elle girin.</span>
                               ) : <span className="text-ink-2">Fiyat henüz okunmadı.</span>}
                             </span>
@@ -220,9 +265,12 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                           {x.status === 'received'
                             ? <Button variant={x.selected ? 'primary' : 'secondary'} aria-pressed={x.selected} disabled={busy === x.id} onClick={() => toggle(x)}>{x.selected ? <><Check size={15} aria-hidden /> Seçildi</> : 'Seç'}</Button>
                             : x.status === 'requested' ? (
-                              x.reply?.suggestion?.has_price ? <Button onClick={() => review(x)}>Öneriyi incele</Button>
-                                : x.reply && !x.reply.read ? <Button variant="secondary" disabled={busy === x.id} onClick={() => readReply(x)}>{busy === x.id ? 'Okunuyor…' : 'Maliyeti oku'}</Button>
-                                : <Button variant="secondary" onClick={() => setForm({ quote: x })}>Yanıt gir</Button>
+                              <span className="flex flex-col items-start gap-1.5">
+                                {x.reply?.suggestion?.has_price && (x.reply.suggestion.options ?? []).length === 0 ? <Button onClick={() => review(x)}>Öneriyi incele</Button>
+                                  : x.reply && !x.reply.read ? <Button variant="secondary" disabled={busy === x.id} onClick={() => readReply(x)}>{busy === x.id ? 'Okunuyor…' : 'Maliyeti oku'}</Button>
+                                  : <Button variant="secondary" onClick={() => setForm({ quote: x })}>Yanıt gir</Button>}
+                                {x.reply?.read && <button type="button" disabled={busy === x.id} onClick={() => readReply(x)} className="cursor-pointer border-0 bg-transparent p-0 text-[12.5px] font-semibold text-brand underline disabled:opacity-40">{busy === x.id ? 'Okunuyor…' : 'Yeniden oku'}</button>}
+                              </span>
                             ) : '—'}
                         </td>
                         <td className="px-5 py-3">
@@ -241,6 +289,14 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                 <span className="text-sm text-ink-2">Seçilen maliyetlerin toplamı</span>
                 <span className="text-base font-bold">{selectedTotals.length ? selectedTotals.map(([c, a]) => money(a, c)).join(' + ') : 'Henüz seçim yok'}</span>
               </div>
+              {selectedTotals.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+                  <span className="text-sm text-ink-2">{detail.shipment.delivery_mode === 'vessel' && !quotes.some((x) => x.selected && (x.kind === 'dob' || x.kind === 'customs'))
+                    ? 'Havayolu maliyeti seçildi. Gemi teslim (DOB) maliyeti henüz seçilmedi; teklifi şimdi açıp DOB satırını sonra da doldurabilirsiniz.'
+                    : 'Seçili maliyetler teklif taslağına satır satır aktarılır; satış tutarını siz belirlersiniz.'}</span>
+                  <LinkButton to={`/isler/${id}?sekme=teklif`}>Teklif taslağını aç</LinkButton>
+                </div>
+              )}
               {selectedTotals.length > 1 && <span className="hint mt-1 block">Farklı para birimleri ayrı gösterilir; kur henüz sistemde tanımlı değil.</span>}
             </Card>
           </>

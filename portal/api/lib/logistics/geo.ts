@@ -44,3 +44,21 @@ export function contactEmails(contacts: unknown): string[] {
   }
   return out.slice(0, 10)
 }
+
+/** İrtibat kişileri: geçerli adresi olanlar, adlarıyla. Aynı adres bir kez. */
+export function contactList(contacts: unknown): { name: string | null; email: string }[] {
+  const out: { name: string | null; email: string }[] = []
+  for (const c of Array.isArray(contacts) ? contacts : []) {
+    const [email] = contactEmails([c])
+    if (!email || out.some((x) => x.email === email)) continue
+    const n = typeof (c as { name?: unknown })?.name === 'string' ? (c as { name: string }).name.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) : ''
+    out.push({ name: n || null, email })
+  }
+  return out.slice(0, 10)
+}
+
+/** Sorgu metnindeki genel hitabı, tek ve adı bilinen irtibat kişisi varsa adıyla değiştirir; aksi halde metne dokunmaz. */
+export function personalizeGreeting(body: string, contacts: { name: string | null }[]): string {
+  const name = contacts.length === 1 ? contacts[0].name : null
+  return name ? body.replace(/^Dear Sir\/Madam,/, `Dear ${name},`) : body
+}

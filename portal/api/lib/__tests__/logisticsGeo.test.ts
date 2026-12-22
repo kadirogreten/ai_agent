@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { airportForPort, contactEmails, countryKey, portKey } from '../logistics/geo'
+import { airportForPort, contactEmails, contactList, countryKey, personalizeGreeting, portKey } from '../logistics/geo'
 
 describe('countryKey', () => {
   it('yazım farklarını eşler', () => {
@@ -25,5 +25,19 @@ describe('contactEmails', () => {
   it('geçerli ve tekrarsız adresleri alır', () => {
     expect(contactEmails([{ email: ' Ops@Fwd.co.kr ' }, { email: 'ops@fwd.co.kr' }, { email: 'bozuk' }, { email: 'a@b.com, c@d.com' }, { name: 'x' }, null])).toEqual(['ops@fwd.co.kr'])
     expect(contactEmails('x')).toEqual([])
+  })
+})
+
+describe('irtibat adı ve hitap', () => {
+  it('adlarıyla listeler', () => {
+    expect(contactList([{ name: ' Kim  Min-jun ', email: 'KIM@fwd.co.kr' }, { email: 'ops@fwd.co.kr' }, { name: 'Adressiz' }, { name: 'Tekrar', email: 'kim@fwd.co.kr' }]))
+      .toEqual([{ name: 'Kim Min-jun', email: 'kim@fwd.co.kr' }, { name: null, email: 'ops@fwd.co.kr' }])
+  })
+  it('tek ve adı bilinen kişide hitabı kişiselleştirir', () => {
+    const body = 'Dear Sir/Madam,\n\nCould you please…'
+    expect(personalizeGreeting(body, [{ name: 'Kim Min-jun' }])).toBe('Dear Kim Min-jun,\n\nCould you please…')
+    expect(personalizeGreeting(body, [{ name: 'A' }, { name: 'B' }])).toBe(body)
+    expect(personalizeGreeting(body, [{ name: null }])).toBe(body)
+    expect(personalizeGreeting('Hello,\nDear Sir/Madam,', [{ name: 'A' }])).toBe('Hello,\nDear Sir/Madam,')
   })
 })

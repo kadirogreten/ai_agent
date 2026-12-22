@@ -5,7 +5,7 @@
 import type { InfoCheck } from './shipment.js'
 
 export type ReplyLang = 'tr' | 'en'
-export type ReplyKind = 'missing_info' | 'job_created'
+export type ReplyKind = 'missing_info' | 'job_created' | 'offer_ack' | 'flight_info'
 export type ReplyDraft = { kind: ReplyKind; lang: ReplyLang; subject: string; body: string; missing: string[] }
 
 const ASK: Record<string, Record<ReplyLang, string>> = {
@@ -69,6 +69,60 @@ export function buildReply(p: {
     L.push(`Please keep ${p.reference} in the subject line of further correspondence.`, '', 'Best regards,', p.sender_name, p.org_name)
   }
   return { kind, lang, subject: replySubject(p.original_subject, p.reference), body: L.join('\n'), missing }
+}
+
+/**
+ * Müşteri teklifi onayladıktan sonraki ara yanıt: onay için teşekkür + rezervasyonun durumu + uçuş/teslim bilgisinin
+ * teyit gelince paylaşılacağı. Tarih ya da uçuş sözü vermez; o bilgi forwarder teyidinden gelir.
+ */
+export function buildOfferAck(p: { reference: string; vessel_name: string | null; to_name: string | null; original_subject: string | null; sender_name: string; org_name: string; lang: ReplyLang; booking_sent: boolean }): ReplyDraft {
+  const name = firstLine(p.to_name).slice(0, 80)
+  const vessel = bareVesselName(p.vessel_name)
+  const L = p.lang === 'tr' ? [
+    name ? `Merhaba ${name},` : 'Merhaba,', '',
+    `Onayınız için teşekkür ederiz. ${vessel ? `MV ${vessel} sevkiyatı` : 'Sevkiyat'} (${p.reference}) için ${p.booking_sent ? 'rezervasyon talebimizi acentamıza ilettik' : 'rezervasyon sürecini başlatıyoruz'}.`, '',
+    'İlk uygun uçuşu ve gemiye tahmini teslim tarihini, acentamızdan teyit gelir gelmez sizinle paylaşacağız.', '',
+    'Saygılarımızla,', p.sender_name, p.org_name,
+  ] : [
+    name ? `Dear ${name},` : 'Dear Sir/Madam,', '',
+    `Thank you for your confirmation. ${p.booking_sent ? 'We have placed the booking request with our agent' : 'We are now arranging the booking'} for ${vessel ? `the MV ${vessel} shipment` : 'the shipment'} (${p.reference}).`, '',
+    'We will share the first available flight and the estimated delivery date on board as soon as our agent confirms.', '',
+    'Best regards,', p.sender_name, p.org_name,
+  ]
+  return { kind: 'offer_ack', lang: p.lang, subject: replySubject(p.original_subject, p.reference), body: L.join('\n'), missing: [] }
+}
+
+/**
+ * Rezervasyon teyidi geldikten sonra müşteriye uçuş bilgisi. Yalnız rezervasyon kaydında olan bilgiler yazılır;
+ * gemiye teslim tarihi için söz verilmez (varış ve gümrük sonrası teyit edilir).
+ */
+export function buildFlightInfo(p: { reference: string; vessel_name: string | null; to_name: string | null; original_subject: string | null; sender_name: string; org_name: string; lang: ReplyLang
+  carrier: string | null; flight_no: string | null; flight_date: string | null; routing: string | null; mawb: string | null; etd: string | null; eta: string | null
+  dest_airport: string | null; dest_port: string | null; delivery_mode: string }): ReplyDraft {
+  const tr = p.lang === 'tr'
+  const name = firstLine(p.to_name).slice(0, 80)
+  const vessel = bareVesselName(p.vessel_name)
+  const d = p.flight_date && /^\d{4}-\d{2}-\d{2}/.test(p.flight_date) ? p.flight_date.slice(0, 10).split('-').reverse().join('.') : null
+  const flight = [firstLine(p.carrier), firstLine(p.flight_no)].filter(Boolean).join(' ')
+  const rows: [string, string, string | null][] = [
+    ['Uçuş', 'Flight', flight || null], ['Uçuş tarihi', 'Flight date', d ? `${d}${p.etd ? ` (ETD ${firstLine(p.etd)})` : ''}` : firstLine(p.etd) || null],
+    ['Tahmini varış', 'Estimated arrival', firstLine(p.eta) ? `${firstLine(p.eta)}${p.dest_airport ? ` · ${firstLine(p.dest_airport)}` : ''}` : null],
+    ['Rota', 'Routing', firstLine(p.routing) || null], ['MAWB', 'MAWB', firstLine(p.mawb) || null],
+  ]
+  const lines = rows.filter(([, , v]) => v).map(([t, e, v]) => `- ${tr ? t : e}: ${v}`)
+  const onboard = p.delivery_mode === 'vessel'
+  const L = tr ? [
+    name ? `Merhaba ${name},` : 'Merhaba,', '',
+    `${vessel ? `MV ${vessel} sevkiyatı` : 'Sevkiyat'} (${p.reference}) için rezervasyon teyidi alınmıştır:`, '', ...lines, '',
+    onboard ? `Gemiye teslim tarihini, kargo varış havalimanına ulaşıp gümrük işlemleri tamamlandığında${p.dest_port ? ` (${firstLine(p.dest_port)})` : ''} ayrıca teyit edeceğiz.` : 'Kargo varış havalimanına ulaştığında ayrıca bilgi vereceğiz.', '',
+    'Saygılarımızla,', p.sender_name, p.org_name,
+  ] : [
+    name ? `Dear ${name},` : 'Dear Sir/Madam,', '',
+    `The booking for ${vessel ? `the MV ${vessel} shipment` : 'the shipment'} (${p.reference}) has been confirmed:`, '', ...lines, '',
+    onboard ? `We will confirm the delivery date on board${p.dest_port ? ` at ${firstLine(p.dest_port)}` : ''} once the cargo has arrived and customs clearance is completed.` : 'We will update you once the cargo has arrived at the destination airport.', '',
+    'Best regards,', p.sender_name, p.org_name,
+  ]
+  return { kind: 'flight_info', lang: p.lang, subject: replySubject(p.original_subject, p.reference), body: L.join('\n'), missing: [] }
 }
 
 /** Düz metni güvenli HTML'e çevirir (mail gövdesi için). Kullanıcı metni hiçbir zaman HTML olarak yorumlanmaz. */
