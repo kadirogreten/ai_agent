@@ -10,6 +10,7 @@ import { pgCode, query, queryOne } from '../lib/db.js'
 import { HttpError, requireUser, type AuthedUser } from '../lib/requireUser.js'
 import { assumedDimsFor, chargeableWeight, parseReference, type PackageInput } from '../lib/logistics/calc.js'
 import { normalizePml } from '../lib/logistics/modaltrans.js'
+import { parseRate } from '../lib/logistics/fx.js'
 import {
   STAGES, UUID_RE, infoChecklist, initialState, parsePartyInput, parseShipmentPayload,
   type PackageRow, type PickupInput, type ShipmentInput,
@@ -54,6 +55,8 @@ const LIST_SQL = `
     FROM lg_shipments s
     LEFT JOIN lg_parties c ON c.id = s.customer_party_id`
 const OPEN = `s.stage NOT IN ('kapandi','iptal')`
+/** Seçili maliyetin (q) teklifin (o) para birimindeki karşılığı; kur eksikse NULL. rq / ro: lg_fx_rates birleştirmeleri. */
+const FX_COST = `(q.amount / COALESCE(rq.per_usd, CASE WHEN q.currency = 'USD' THEN 1 END) * COALESCE(ro.per_usd, CASE WHEN o.currency = 'USD' THEN 1 END))`
 /** Önce sizi bekleyenler, sonra son tarihi en yakın olan. */
 const LIST_ORDER = `ORDER BY (s.waiting_on = 'you' AND NOT s.blocked) DESC, COALESCE(s.deadline, s.vessel_eta) ASC NULLS LAST, s.updated_at DESC`
 
@@ -92,13 +95,15 @@ router.get('/analytics', handle(async ({ user, req }) => {
              (SELECT round(avg(extract(epoch FROM (o.decided_at - o.sent_at)) / 86400)::numeric, 1)::float
                 FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
                WHERE s.org_id = $1 AND o.status = 'accepted' AND o.sent_at IS NOT NULL AND o.decided_at >= now() - make_interval(days => $2)) AS days_to_accept`, [org, days]),
-    // Kabul edilen teklifler: satış teklifin para biriminde; maliyet yalnız aynı para birimindeki seçili kalemlerden toplanır (kur çevirisi yok).
+    // Kabul edilen teklifler: satış teklifin para biriminde; maliyet kur tablosuyla teklifin para birimine çevrilir. Kuru girilmemiş kalem toplama girmez ve sayılır.
     query<Row>(`
       SELECT o.currency, count(*)::int AS jobs, sum(o.total)::float AS revenue,
-             COALESCE(sum(c.same_cur), 0)::float AS cost, (count(*) FILTER (WHERE COALESCE(c.other_cur, 0) > 0))::int AS jobs_with_other_currency
+             COALESCE(sum(c.cost), 0)::float AS cost, (count(*) FILTER (WHERE COALESCE(c.unconverted, 0) > 0))::int AS jobs_with_other_currency
         FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
-        LEFT JOIN LATERAL (SELECT sum(q.amount) FILTER (WHERE q.currency = o.currency) AS same_cur, count(*) FILTER (WHERE q.currency <> o.currency) AS other_cur
-                             FROM lg_cost_quotes q WHERE q.shipment_id = o.shipment_id AND q.selected) c ON true
+        LEFT JOIN LATERAL (SELECT sum(${FX_COST}) AS cost, count(*) FILTER (WHERE ${FX_COST} IS NULL) AS unconverted
+                             FROM lg_cost_quotes q LEFT JOIN lg_fx_rates rq ON rq.org_id = s.org_id AND rq.currency = q.currency
+                             LEFT JOIN lg_fx_rates ro ON ro.org_id = s.org_id AND ro.currency = o.currency
+                            WHERE q.shipment_id = o.shipment_id AND q.selected AND q.amount IS NOT NULL) c ON true
        WHERE s.org_id = $1 AND o.status = 'accepted' AND o.decided_at >= now() - make_interval(days => $2)
        GROUP BY o.currency ORDER BY sum(o.total) DESC`, [org, days]),
     query<Row>(`
@@ -122,6 +127,63 @@ router.get('/analytics', handle(async ({ user, req }) => {
              (SELECT l.monthly_budget_usd::float FROM lg_llm_settings l WHERE l.org_id = $1) AS budget`, [org]), null),
   ])
   return { days, funnel, period, money, upcoming, risky, waiting, llm }
+}))
+
+// ── Kurlar (elle girilir; 1 USD = per_usd birim) ────────────────────────────
+router.get('/fx-rates', handle(async ({ user }) => ({
+  rates: await query<Row>(`SELECT r.currency, r.per_usd::float AS per_usd, r.updated_at, u.full_name AS updated_by_name FROM lg_fx_rates r LEFT JOIN users u ON u.id = r.updated_by WHERE r.org_id = $1 ORDER BY r.currency`, [user.orgId]),
+})))
+router.put('/fx-rates', handle(async ({ user, req }) => {
+  const v = parseRate(req.body)
+  if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
+  if (v.per_usd == null) await query('DELETE FROM lg_fx_rates WHERE org_id = $1 AND currency = $2', [user.orgId, v.currency])
+  else await query(`INSERT INTO lg_fx_rates (org_id, currency, per_usd, updated_by) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (org_id, currency) DO UPDATE SET per_usd = EXCLUDED.per_usd, updated_by = EXCLUDED.updated_by, updated_at = now()`, [user.orgId, v.currency, v.per_usd, user.userId])
+  console.log('[logistics] kur', v.currency, v.per_usd, 'yapan', user.userId)
+  return { ok: true }
+}))
+
+// ── Marj ipucu: geçmişte kabul edilen tekliflerde gerçekleşen marj (yalnız istatistik; fiyatı kullanıcı belirler) ──
+router.get('/shipments/:id/margin-hint', handle(async ({ user, req }) => {
+  const id = req.params.id ?? ''
+  if (!UUID_RE.test(id)) throw new HttpError(400, 'Geçersiz kimlik')
+  const s = await queryOne<{ customer_party_id: string | null; origin_country: string | null }>('SELECT customer_party_id, origin_country FROM lg_shipments WHERE id = $1 AND org_id = $2', [id, user.orgId])
+  if (!s) throw new HttpError(404, 'İş bulunamadı')
+  // Her iş için kabul edilen son teklif; maliyet teklifin para birimine çevrilir, çevrilemeyen iş sayılmaz.
+  const rows = await query<{ customer_party_id: string | null; origin_country: string | null; margin: number }>(`
+    SELECT x.customer_party_id, x.origin_country, round(((x.total - x.cost) / x.cost * 100)::numeric, 1)::float AS margin
+      FROM (SELECT DISTINCT ON (o.shipment_id) o.shipment_id, sh.customer_party_id, sh.origin_country, o.total::float AS total, o.decided_at,
+                   (SELECT CASE WHEN bool_or(${FX_COST} IS NULL) THEN NULL ELSE sum(${FX_COST}) END
+                      FROM lg_cost_quotes q LEFT JOIN lg_fx_rates rq ON rq.org_id = sh.org_id AND rq.currency = q.currency
+                      LEFT JOIN lg_fx_rates ro ON ro.org_id = sh.org_id AND ro.currency = o.currency
+                     WHERE q.shipment_id = o.shipment_id AND q.selected AND q.amount IS NOT NULL)::float AS cost
+              FROM lg_offers o JOIN lg_shipments sh ON sh.id = o.shipment_id
+             WHERE sh.org_id = $1 AND o.status = 'accepted' AND o.shipment_id <> $2 ORDER BY o.shipment_id, o.version DESC) x
+     WHERE x.cost > 0 ORDER BY x.decided_at DESC NULLS LAST LIMIT 200`, [user.orgId, id])
+  const stat = (list: number[]) => (list.length === 0 ? null : { n: list.length, avg: Math.round((list.reduce((a, b) => a + b, 0) / list.length) * 10) / 10, min: Math.min(...list), max: Math.max(...list) })
+  return {
+    customer: s.customer_party_id ? stat(rows.filter((r) => r.customer_party_id === s.customer_party_id).slice(0, 10).map((r) => r.margin)) : null,
+    route: s.origin_country ? stat(rows.filter((r) => r.origin_country === s.origin_country).slice(0, 20).map((r) => r.margin)) : null,
+    all: stat(rows.slice(0, 50).map((r) => r.margin)),
+  }
+}))
+
+// ── Genel arama: referans, gemi, müşteri, müşteri referansı, MAWB / HAWB / takip no ──
+router.get('/search', handle(async ({ user, req }) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : ''
+  if (q.length < 2) return { results: [] }
+  const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`
+  // MAWB aramasında tire ve boşluk fark etmesin.
+  const digits = q.replace(/[^0-9A-Za-z]/g, '')
+  const results = await query<Row>(`
+    SELECT s.id, s.reference, s.vessel_name, s.stage, c.name AS customer, b.mawb,
+           CASE WHEN s.reference ILIKE $2 THEN 'Referans' WHEN s.vessel_name ILIKE $2 THEN 'Gemi' WHEN c.name ILIKE $2 THEN 'Müşteri' WHEN s.customer_ref ILIKE $2 THEN 'Müşteri referansı'
+                WHEN b.hawb ILIKE $2 THEN 'HAWB' WHEN b.tracking_no ILIKE $2 THEN 'Takip no' ELSE 'MAWB' END AS matched
+      FROM lg_shipments s LEFT JOIN lg_parties c ON c.id = s.customer_party_id LEFT JOIN lg_bookings b ON b.shipment_id = s.id
+     WHERE s.org_id = $1 AND (s.reference ILIKE $2 OR s.vessel_name ILIKE $2 OR c.name ILIKE $2 OR s.customer_ref ILIKE $2 OR b.hawb ILIKE $2 OR b.tracking_no ILIKE $2
+            OR ($3 <> '' AND regexp_replace(COALESCE(b.mawb, ''), '[^0-9A-Za-z]', '', 'g') ILIKE '%' || $3 || '%'))
+     ORDER BY (s.stage IN ('kapandi','iptal')), s.updated_at DESC LIMIT 8`, [user.orgId, like, digits.length >= 4 ? digits : ''])
+  return { results }
 }))
 
 // ── Talepler ─────────────────────────────────────────────────────────────────

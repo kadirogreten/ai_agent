@@ -10,7 +10,7 @@ import { MailItem } from './Mail'
 export const OUT_KIND: Record<string, string> = {
   missing_info: 'Eksik bilgi isteği', job_created: 'İş açıldı bildirimi', cost_request: 'Maliyet sorgusu', offer: 'Teklif', offer_ack: 'Onay sonrası ara yanıt',
   booking_request: 'Rezervasyon talebi', schedule_confirm: 'Uçuş programı onayı', flight_info: 'Uçuş bilgisi', dob_request: 'DOB sorgusu', pre_alert: 'Pre-alert',
-  status_update: 'Durum bildirimi', pod_request: 'POD talebi', other: 'Gönderilen mail',
+  status_update: 'Durum bildirimi', pod_request: 'POD talebi', reminder: 'Hatırlatma', other: 'Gönderilen mail',
 }
 const fmtWhen = (iso: string | null) => (iso ? new Date(iso).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—')
 

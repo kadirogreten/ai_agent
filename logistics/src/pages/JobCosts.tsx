@@ -8,6 +8,7 @@ import { fmtDate } from '@/lib/format'
 import type { CostQuote, ShipmentDetail } from '@/lib/types'
 import { FEE_BASES, FEE_BASIS_LABEL, type CostFee, type CostOption } from '@shared/costExtract'
 import CostRequestCard from './CostRequestCard'
+import ReminderButton from '@/components/ReminderButton'
 import { Button, Card, EmptyState, ErrorState, LinkButton, Loading, SectionTitle, StatusPill } from '@/design/ui'
 
 type Draft = { party_id: string; kind: QuoteKind; status: QuoteStatus; currency: Currency; amount: string; rate_per_kg: string; chargeable_kg: string
@@ -279,6 +280,7 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                                 {x.reply?.suggestion?.has_price && (x.reply.suggestion.options ?? []).length === 0 ? <Button onClick={() => review(x)}>Öneriyi incele</Button>
                                   : x.reply && !x.reply.read ? <Button variant="secondary" disabled={busy === x.id} onClick={() => readReply(x)}>{busy === x.id ? 'Okunuyor…' : 'Maliyeti oku'}</Button>
                                   : <Button variant="secondary" onClick={() => setForm({ quote: x })}>Yanıt gir</Button>}
+                                {!x.reply && <ReminderButton quoteId={x.id} />}
                                 {x.reply?.read && <button type="button" disabled={busy === x.id} onClick={() => readReply(x)} className="cursor-pointer border-0 bg-transparent p-0 text-[12.5px] font-semibold text-brand underline disabled:opacity-40">{busy === x.id ? 'Okunuyor…' : 'Yeniden oku'}</button>}
                               </span>
                             ) : '—'}

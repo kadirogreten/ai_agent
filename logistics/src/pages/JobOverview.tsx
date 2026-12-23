@@ -52,6 +52,9 @@ export default function JobOverview({ detail }: { detail: ShipmentDetail }) {
   const ms = [...(ops.data?.milestones ?? [])].sort((x, y) => new Date(y.occurred_at).getTime() - new Date(x.occurred_at).getTime())
   const docs = ops.data?.documents ?? []
   const feed = mails.data ?? []
+  // Varış acentasının yazdığı "havalimanında en geç" tarihi ile uçuş tarihi karşılaştırılır.
+  const latestBy = qs.map((q) => (q.kind === 'dob' || q.kind === 'customs' ? q.reply?.suggestion?.latest_arrival_date ?? null : null)).filter((x): x is string => !!x).sort()[0] ?? null
+  const lateFlight = !!(latestBy && b?.flight_date && b.flight_date.slice(0, 10) > latestBy)
 
   return (
     <Card>
@@ -87,6 +90,7 @@ export default function JobOverview({ detail }: { detail: ShipmentDetail }) {
               <span>{(b.flight_no && b.carrier && b.flight_no.toUpperCase().startsWith(b.carrier.toUpperCase()) ? b.flight_no : [b.carrier, b.flight_no].filter(Boolean).join(' ')) || 'Uçuş girilmedi'}{b.flight_date ? ` · ${fmtDate(b.flight_date)}` : ''}{b.routing ? ` · ${b.routing}` : ''}</span>
               <Dim>MAWB: {b.mawb ?? '—'}{b.hawb ? ` · HAWB: ${b.hawb}` : ''}{b.tracking_no ? ` · Takip: ${b.tracking_no}` : ''}</Dim>
               <Dim>Forwarder: {b.forwarder?.name ?? '—'} · Varış acentası: {b.dest_agent?.name ?? '—'}</Dim>
+              {latestBy && <span className={`text-[13px] ${lateFlight ? 'font-semibold text-bad' : 'text-ink-2'}`}>{lateFlight ? `Uçuş, acentanın istediği en geç varış tarihinden (${fmtDate(latestBy)}) sonra. Daha erken uçuş isteyin ya da acentayla teyitleşin.` : `Acentanın istediği en geç varış: ${fmtDate(latestBy)}; uçuş bu tarihe uyuyor.`}</span>}
               {detail.shipment.delivery_mode === 'vessel' && !b.dest_agent?.consignee_block && <span className="text-[13px] text-warn">Consignee bilgisi yok; AWB için varış acentası seçilmeli.</span>}
               {b.weighed_chargeable_kg != null && <Dim>Tartılan: {b.weighed_pieces ?? '?'} kap · ücrete esas {Number(b.weighed_chargeable_kg)} kg</Dim>}
             </>

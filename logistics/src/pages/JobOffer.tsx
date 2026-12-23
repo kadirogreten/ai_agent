@@ -1,3 +1,5 @@
+import { convert, type FxRates } from '@shared/fx'
+import ReminderButton from '@/components/ReminderButton'
 import { useMemo, useState } from 'react'
 import { Check, Copy, Plus, Trash2 } from 'lucide-react'
 import { OFFER_DECISION_LABEL } from '@shared/offerReply'
@@ -32,15 +34,18 @@ const PILL: Record<OfferStatus, 'you' | 'agent' | 'ext' | 'done' | 'bad'> = {
 }
 
 /** Seçili maliyetlerden satış önerileri: aynı para birimindeki maliyet × (1 + müşteri marjı). Anahtar: "adım:satır". */
-function suggestions(quotes: CostQuote[], currency: Currency, marginPct: number | null | undefined): Map<string, number> {
+function suggestions(quotes: CostQuote[], currency: Currency, marginPct: number | null | undefined, rates: FxRates = {}): Map<string, number> {
   const out = new Map<string, number>()
   if (marginPct == null) return out
   const cost = new Map<string, number>()
   for (const q of quotes) {
     const to = QUOTE_TO_LINE[q.kind]
-    if (!q.selected || q.amount == null || q.currency !== currency || !to) continue
+    if (!q.selected || q.amount == null || !to) continue
+    // Başka para birimindeki maliyet, Ayarlar'daki kurla teklifin para birimine çevrilir; kur yoksa öneriye girmez.
+    const amt = convert(Number(q.amount), q.currency, currency, rates)
+    if (amt == null) continue
     const k = `${to.step}:${to.line}`
-    cost.set(k, (cost.get(k) ?? 0) + Number(q.amount))
+    cost.set(k, (cost.get(k) ?? 0) + amt)
   }
   for (const [k, c] of cost) out.set(k, suggestSale(c, Number(marginPct)))
   return out
@@ -92,7 +97,14 @@ function Editor({ detail, quotes, from, editing, needReason, onDone, onCancel }:
   const [marginText, setMarginText] = useState(customerMargin == null ? '' : String(customerMargin))
   const marginNum = Number(marginText.trim().replace(',', '.'))
   const margin = marginText.trim() !== '' && Number.isFinite(marginNum) && marginNum >= 0 && marginNum <= 500 ? marginNum : null
-  const sug = useMemo(() => suggestions(quotes, d.currency, margin), [quotes, d.currency, margin])
+  const fx = useAsync(() => api.fxRates(), [])
+  const rates: FxRates = useMemo(() => Object.fromEntries((fx.data?.rates ?? []).map((r) => [r.currency, r.per_usd])), [fx.data])
+  const hint = useAsync(() => api.marginHint(detail.shipment.id), [detail.shipment.id])
+  const sug = useMemo(() => suggestions(quotes, d.currency, margin, rates), [quotes, d.currency, margin, rates])
+  const foreign = selected.filter((q) => q.currency !== d.currency)
+  const unconverted = foreign.filter((q) => convert(Number(q.amount), q.currency, d.currency, rates) == null)
+  const stat = (label: string, x: { n: number; avg: number; min: number; max: number } | null | undefined) => (x ? `${label}: ortalama %${String(x.avg).replace('.', ',')} (${x.n} iş, %${String(x.min).replace('.', ',')}–%${String(x.max).replace('.', ',')})` : null)
+  const hints = [stat('Bu müşteri', hint.data?.customer), stat('Bu kalkış ülkesi', hint.data?.route), stat('Tüm işler', hint.data?.all)].filter(Boolean)
   const applySuggestions = () => set({ steps: d.steps.map((s) => ({ ...s, lines: s.lines.map((l, i) => (sug.has(`${s.key}:${i}`) && !l.at_cost ? { ...l, amount: String(sug.get(`${s.key}:${i}`)) } : l)) })) })
 
   async function save() {
@@ -197,8 +209,15 @@ function Editor({ detail, quotes, from, editing, needReason, onDone, onCancel }:
                 </div>
                 <span className="text-[12.5px] text-ink-2">
                   {customerMargin != null ? `${detail.shipment.customer?.name ?? 'Müşteri'} için tanımlı marj %${String(customerMargin).replace('.', ',')}.` : 'Bu iş için müşteri marjı tanımlı değil; buraya yazdığınız oran yalnız bu teklifin önerisinde kullanılır.'}
-                  {margin != null && sug.size === 0 ? ' Seçili maliyet teklifle aynı para biriminde olmadığı için öneri üretilemedi.' : ''}
+                  {margin != null && sug.size === 0 && selected.length > 0 ? ' Seçili maliyetler teklifin para birimine çevrilemediği için öneri üretilemedi.' : ''}
                 </span>
+                {foreign.length > 0 && (
+                  <span className={`text-[12.5px] ${unconverted.length ? 'text-warn' : 'text-ink-2'}`}>
+                    {unconverted.length > 0 ? `${[...new Set(unconverted.map((q) => q.currency))].join(', ')} için kur girilmemiş; bu maliyetler öneriye girmedi. Ayarlar → Kurlar'dan ekleyin.`
+                      : `Başka para birimindeki maliyetler Ayarlar'daki kurla ${d.currency}'ye çevrildi: ${foreign.map((q) => `${Number(q.amount).toLocaleString('tr-TR')} ${q.currency} → ${convert(Number(q.amount), q.currency, d.currency, rates)?.toLocaleString('tr-TR')} ${d.currency}`).join('; ')}.`}
+                  </span>
+                )}
+                {hints.length > 0 && <span className="text-[12.5px] text-ink-2">Kabul edilen geçmiş tekliflerde gerçekleşen marj — {hints.join(' · ')}. Yalnız bilgi içindir; oranı siz belirlersiniz.</span>}
               </div>
             )}
             <span className="hint">{selected.length > 0 && !sameCur ? 'Maliyetler teklifle aynı para biriminde değil; kur tanımlı olmadığı için fark hesaplanmadı.' : 'Öneri yalnız başlangıçtır; özel durumlarda tutarı elle değiştirin. Toplamları sistem hesaplar.'}</span>
@@ -231,6 +250,7 @@ export default function JobOffer({ detail, onChanged }: { detail: ShipmentDetail
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const [replyAll, setReplyAll] = useState(true)
+  const [attachPdf, setAttachPdf] = useState(true)
   const [sentTo, setSentTo] = useState<string | null>(null)
   const [ackOpen, setAckOpen] = useState(false)
   const latestId = offers.data?.offers[0]?.id
@@ -268,7 +288,7 @@ export default function JobOffer({ detail, onChanged }: { detail: ShipmentDetail
     setBusy(true); setError(null)
     try {
       if (approveFirst) await api.offerTransition(cur.id, 'approve')
-      const r = await mailApi.sendOffer(cur.id, replyAll)
+      const r = await mailApi.sendOffer(cur.id, replyAll, attachPdf)
       setSentTo(r.marked ? r.to : `${r.to} (mail gitti ama durum güncellenemedi; "Müşteriye gönderildi"ye elle basın)`)
     } catch (e) { setError(e instanceof ApiError ? [e.message, ...e.details].join(' · ') : 'Gönderilemedi') }
     finally { setBusy(false); offers.reload(); onChanged() }
@@ -288,6 +308,7 @@ export default function JobOffer({ detail, onChanged }: { detail: ShipmentDetail
       <span>Kime: <strong className="break-all text-ink">{send.data.to?.name ? `${send.data.to.name} · ` : ''}{send.data.to?.email}</strong></span>
       <span className="break-words">Konu: {send.data.subject}</span>
       {send.data.cc.length > 0 && <label className="flex cursor-pointer items-start gap-2"><input type="checkbox" className="mt-0.5" checked={replyAll} onChange={(e) => setReplyAll(e.target.checked)} /><span className="break-all">Bilgideki kişilere de gönder: {send.data.cc.join(', ')}</span></label>}
+      <label className="flex cursor-pointer items-start gap-2"><input type="checkbox" className="mt-0.5" checked={attachPdf} onChange={(e) => setAttachPdf(e.target.checked)} /><span>Teklif özetini PDF olarak ekle</span></label>
       <span>Talep mailine yanıt olarak, aynı zincirde gider.</span>
     </span>
   ) : null
@@ -343,7 +364,7 @@ export default function JobOffer({ detail, onChanged }: { detail: ShipmentDetail
                 <Button variant={send.data?.can_send ? 'secondary' : 'primary'} onClick={() => go('mark_sent', 'Teklif müşteriye gönderildi olarak işaretlensin mi? Bu işaret geri alınamaz; değişiklik için yeni sürüm açılır.')} disabled={busy}>Müşteriye gönderildi</Button>
                 <Button variant="secondary" onClick={() => go('return')} disabled={busy}>Taslağa geri al</Button></>)
               : cur.status === 'sent' ? (<>
-                {!cur.customer_reply ? <span className="text-sm text-ink-2">Müşterinin yanıtı bekleniyor. Yanıt klasöre düşünce burada görünür.</span> : (
+                {!cur.customer_reply ? <span className="flex flex-col items-start gap-2 text-sm text-ink-2">Müşterinin yanıtı bekleniyor. Yanıt klasöre düşünce burada görünür.{cur.id === latest.id && <ReminderButton offerId={cur.id} />}</span> : (
                   <div className="flex flex-col gap-2 rounded-lg border border-brand-100 bg-brand-50 px-3 py-2.5 text-[13px]">
                     <span className="font-semibold">Müşteri yanıt verdi{cur.customer_reply.from_email ? ` · ${cur.customer_reply.from_email}` : ''}{cur.customer_reply.received_at ? ` · ${fmtDate(cur.customer_reply.received_at)}` : ''}</span>
                     {cur.customer_reply.reply ? (<>

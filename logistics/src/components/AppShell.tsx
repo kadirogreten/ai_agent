@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
+import GlobalSearch from './GlobalSearch'
 import { BookOpen, Box, Mail as MailIcon, CheckCircle2, UserCog, Users as UsersIcon, Globe, Home, List, LogOut, Menu, Plus, Route as RouteIcon, X, BarChart3, Settings as SettingsIcon } from 'lucide-react'
 import { logout } from '@/lib/api'
 import type { SessionUser } from '@/lib/session'
@@ -71,6 +72,7 @@ export default function AppShell({ user }: { user: SessionUser }) {
             className="flex h-10 w-10 items-center justify-center rounded-lg border border-line lg:hidden">
             {open ? <X size={18} aria-hidden /> : <Menu size={18} aria-hidden />}
           </button>
+          <GlobalSearch />
           <div className="ml-auto flex items-center gap-2.5">
             <LinkButton to="/yeni"><Plus size={16} aria-hidden /> Yeni iş</LinkButton>
             <span title={`${user.full_name} · ${user.email}`} aria-label={`Oturum: ${user.full_name}`} className="flex h-9 w-9 items-center justify-center rounded-full bg-brand-100 text-[13px] font-bold text-brand">{initials}</span>

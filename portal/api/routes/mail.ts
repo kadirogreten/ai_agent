@@ -17,6 +17,8 @@ import { buildFlightInfo, buildOfferAck, buildReply, guessLang, replySubject, te
 import { loadShipment } from './logistics.js'
 import { afterQuoteChange, applyOfferTransition, contextOf, shipmentOf } from './logisticsCommercial.js'
 import { syncFlow } from './logisticsOps.js'
+import { offerPdf, offerPdfName, type OfferPdfInput } from '../lib/offerPdf.js'
+import { CURRENCY_SYMBOL } from '../lib/logistics/offer.js'
 import { bouncedAddresses, buildOpsUpdateRequest, opsFromExtraction, type OpsUpdate } from '../lib/logistics/opsUpdate.js'
 import { DOC_KINDS, MILESTONE_LABEL } from '../lib/logistics/ops.js'
 import { renderCostRequest } from '../lib/logistics/offer.js'
@@ -902,11 +904,12 @@ async function afterSyncCosts(orgId: string): Promise<void> {
 // ── Onaylanan teklifi müşteriye gönderme ────────────────────────────────────
 // Teklif yalnız "onaylandı" durumundayken ve bir kullanıcı gönder dediğinde gider; talep mailinin yanıtı olarak, aynı zincirde.
 
-type OfferRow = { id: string; shipment_id: string; status: string; version: number; body_text: string; reference: string }
+type OfferRow = { id: string; shipment_id: string; status: string; version: number; body_text: string; reference: string; language: 'tr' | 'en'; currency: string; steps: OfferPdfInput['steps']; total: string; has_at_cost: boolean; valid_until: string | null; addressee: string | null; sent_at: Date | null; vessel_name: string | null; origin_country: string | null; dest_port: string | null; dest_airport: string | null }
 async function offerForSend(orgId: string, id: string | undefined): Promise<OfferRow> {
   if (!UUID_RE.test(id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
   const o = await queryOne<OfferRow>(
-    `SELECT o.id, o.shipment_id, o.status, o.version, o.body_text, s.reference FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE o.id = $1 AND s.org_id = $2`, [id, orgId])
+    `SELECT o.id, o.shipment_id, o.status, o.version, o.body_text, s.reference, o.language, o.currency, o.steps, o.total, o.has_at_cost, o.valid_until::text AS valid_until, o.addressee, o.sent_at,
+            s.vessel_name, s.origin_country, s.dest_port, s.dest_airport FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE o.id = $1 AND s.org_id = $2`, [id, orgId])
   if (!o) throw new HttpError(404, 'Teklif bulunamadı')
   return o
 }
@@ -935,14 +938,27 @@ router.post('/offers/:id/send', handle(async ({ user, req }) => {
   if (!m) throw new HttpError(409, 'Bu işe bağlı bir müşteri maili yok; teklifi kendi postanızdan gönderin')
   const replyAll = (req.body as Row | undefined)?.reply_all === true && (m.cc_emails ?? []).length > 0
   const subject = replySubject(m.subject, o.reference)
+  // Teklif PDF'i gönderimden önce üretilir: üretilemezse mail hiç gitmez.
+  let pdf: { name: string; data: Buffer } | null = null
+  if ((req.body as Row | undefined)?.attach_pdf === true) {
+    const org = await queryOne<{ name: string }>('SELECT name FROM organizations WHERE id = $1', [user.orgId])
+    const lang = o.language === 'en' ? 'en' : 'tr'
+    const data = await offerPdf({
+      reference: o.reference, version: o.version, language: lang, currency: o.currency, symbol: (CURRENCY_SYMBOL as Record<string, string>)[o.currency] ?? `${o.currency} `,
+      vessel_name: o.vessel_name, route: [o.origin_country, o.dest_port ?? o.dest_airport].filter(Boolean).join(' → ') || null, addressee: o.addressee, valid_until: o.valid_until,
+      steps: Array.isArray(o.steps) ? o.steps : [], total: Number(o.total), has_at_cost: o.has_at_cost, package_line: null,
+    }, { orgName: org?.name ?? '' })
+    pdf = { name: offerPdfName(o.reference, o.version, lang), data }
+  }
   const { token, account } = await accessTokenFor(user.orgId)
   const quoted = m.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader(m)}</div>${textToHtml(m.body_text.slice(0, 20_000))}` : ''
   await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(m.provider_message_id)}/${replyAll ? 'replyAll' : 'reply'}`, {
-    message: { subject, body: { contentType: 'html', content: `${textToHtml(o.body_text)}${quoted}` } },
+    message: { subject, body: { contentType: 'html', content: `${textToHtml(o.body_text)}${quoted}` },
+      ...(pdf ? { attachments: [{ '@odata.type': '#microsoft.graph.fileAttachment', name: pdf.name, contentType: 'application/pdf', contentBytes: pdf.data.toString('base64') }] } : {}) },
   })
   const to = replyAll ? [m.from_email, ...m.cc_emails].join(', ') : m.from_email
-  await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, reply_to_id, offer_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,$5,'offer',$6,$7,$8,$9)`,
-    [user.orgId, account.id, o.shipment_id, m.id, o.id, to, subject, o.body_text, user.userId])
+  await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, reply_to_id, offer_id, kind, to_email, subject, body_text, sent_by, attachment_name) VALUES ($1,$2,$3,$4,$5,'offer',$6,$7,$8,$9,$10)`,
+    [user.orgId, account.id, o.shipment_id, m.id, o.id, to, subject, o.body_text, user.userId, pdf?.name ?? null])
   // Mail gitti; teklif "gönderildi" durumuna alınır. Bu adım başarısız olursa mail geri alınamaz, kullanıcıya söylenir.
   let marked = true
   try { await applyOfferTransition(user, o.id, 'mark_sent', null) } catch (e) { marked = false; console.error('[mail] teklif gönderildi ama durum güncellenemedi', o.id, e instanceof Error ? e.message : e) }
@@ -1410,6 +1426,58 @@ router.get('/ops-updates', handle(async ({ user, req }) => {
   return { updates: await query<Row>(
     `SELECT id AS message_id, from_name, from_email, subject, received_at, body_preview AS preview, ops_read_at IS NOT NULL AS read, ops_read AS update, ops_applied AS applied, has_attachments
        FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND ops_update AND removed_at IS NULL ORDER BY received_at DESC NULLS LAST LIMIT 30`, [user.orgId, sid]) }
+}))
+
+// ── Hatırlatmalar: yanıt vermeyen forwarder / acentaya ya da teklife dönmeyen müşteriye ──
+// Metin kısa ve sabittir; alıcıyı sunucu belirler. dry=true iken yalnız önizleme döner, mail gitmez.
+async function reminderDraft(orgId: string, userId: string, b: Row) {
+  const who = await queryOne<{ full_name: string; org_name: string }>('SELECT u.full_name, o.name AS org_name FROM users u JOIN organizations o ON o.id = u.org_id WHERE u.id = $1', [userId])
+  const sign = [who?.full_name, who?.org_name].filter(Boolean).join('\n')
+  if (typeof b.quote_id === 'string' && UUID_RE.test(b.quote_id)) {
+    const q = await queryOne<{ shipment_id: string; party_id: string; status: string; name: string; contacts: unknown; reference: string }>(
+      `SELECT q.shipment_id, q.party_id, q.status, p.name, p.contacts, s.reference FROM lg_cost_quotes q JOIN lg_shipments s ON s.id = q.shipment_id JOIN lg_parties p ON p.id = q.party_id WHERE q.id = $1 AND s.org_id = $2`, [b.quote_id, orgId])
+    if (!q) throw new HttpError(404, 'Maliyet kaydı bulunamadı')
+    if (q.status !== 'requested') throw new HttpError(409, 'Bu sorgu artık yanıt beklemiyor')
+    const orig = await queryOne<{ subject: string; body_text: string; sent_at: Date }>(
+      `SELECT subject, body_text, sent_at FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND party_id = $3 AND kind IN ('cost_request','dob_request') ORDER BY sent_at ASC LIMIT 1`, [orgId, q.shipment_id, q.party_id])
+    if (!orig) throw new HttpError(409, 'Bu tarafa sistemden gönderilmiş bir sorgu yok; hatırlatma gönderilemiyor')
+    const contacts = contactList(q.contacts)
+    const emails = contactEmails(q.contacts)
+    if (emails.length === 0) throw new HttpError(409, `${q.name} kaydında e-posta adresi yok`)
+    const sent = new Date(orig.sent_at).toISOString().slice(0, 10).split('-').reverse().join('.')
+    const body = personalizeGreeting(['Dear Sir/Madam,', '', `Kindly be reminded of our inquiry below, sent on ${sent}. We would appreciate your quotation at your earliest convenience.`, '', 'Best regards,', sign].join('\n'), contacts)
+    return { kind: 'quote' as const, shipmentId: q.shipment_id, partyId: q.party_id, replyTo: null as (ReplySource | null), to: emails, name: q.name, subject: /^re:/i.test(orig.subject) ? orig.subject : `RE: ${orig.subject}`, body, quoted: orig.body_text }
+  }
+  if (typeof b.offer_id === 'string' && UUID_RE.test(b.offer_id)) {
+    const o = await offerForSend(orgId, b.offer_id)
+    if (o.status !== 'sent') throw new HttpError(409, 'Yalnız gönderilmiş ve yanıt bekleyen teklif için hatırlatma yapılır')
+    const m = await requestMailOf(orgId, o.shipment_id)
+    if (!m?.from_email) throw new HttpError(409, 'Bu işe bağlı bir müşteri maili yok')
+    const sent = o.sent_at ? new Date(o.sent_at).toISOString().slice(0, 10).split('-').reverse().join('.') : ''
+    const body = o.language === 'en'
+      ? ['Dear Sir/Madam,', '', `Kindly be reminded of our quotation${sent ? ` sent on ${sent}` : ''} for ${o.reference}. We would appreciate your confirmation or comments so that we can proceed with the booking.`, '', 'Best regards,', sign].join('\n')
+      : ['Merhaba,', '', `${o.reference} için${sent ? ` ${sent} tarihinde` : ''} ilettiğimiz teklifimizle ilgili dönüşünüzü rica ederiz. Onayınızla birlikte rezervasyonu başlatacağız.`, '', 'Saygılarımızla,', sign].join('\n')
+    return { kind: 'offer' as const, shipmentId: o.shipment_id, partyId: null as string | null, replyTo: m as ReplySource, to: [m.from_email], name: m.from_name, subject: replySubject(m.subject, o.reference), body, quoted: null as string | null }
+  }
+  throw new HttpError(400, 'Girdi geçersiz')
+}
+
+router.post('/reminder', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  const d = await reminderDraft(user.orgId, user.userId, b)
+  const last = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND kind = 'reminder' AND subject = $3 ORDER BY sent_at DESC LIMIT 1`, [user.orgId, d.shipmentId, d.subject])
+  if (b.dry === true) return { sent: false, to: d.to, name: d.name, subject: d.subject, body: d.body, last_sent_at: last?.sent_at ?? null }
+  const { token, account } = await accessTokenFor(user.orgId)
+  if (d.replyTo) {
+    const quoted = d.replyTo.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader(d.replyTo)}</div>${textToHtml(d.replyTo.body_text.slice(0, 20_000))}` : ''
+    await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(d.replyTo.provider_message_id)}/reply`, { message: { subject: d.subject, body: { contentType: 'html', content: `${textToHtml(d.body)}${quoted}` } } })
+  } else {
+    const quoted = d.quoted ? `<br><hr>${textToHtml(d.quoted.slice(0, 10_000))}` : ''
+    await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: d.subject, body: { contentType: 'html', content: `${textToHtml(d.body)}${quoted}` }, toRecipients: d.to.map((address) => ({ emailAddress: { address } })) } })
+  }
+  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: d.shipmentId, replyToId: d.replyTo?.id ?? null, partyId: d.partyId, kind: 'reminder', to: d.to.join(', '), subject: d.subject, body: d.body, userId: user.userId })
+  console.log('[mail] hatırlatma gönderildi', d.kind, d.shipmentId, 'yapan', user.userId)
+  return { sent: true, to: d.to, name: d.name, subject: d.subject, body: d.body, last_sent_at: new Date() }
 }))
 
 // ── Operasyon mailleri: durum bildirimi, toplama bildirimi, pre-alert, POD talebi ─────────────────────────────

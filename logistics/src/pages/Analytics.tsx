@@ -93,8 +93,8 @@ export default function Analytics() {
                 </table>
               </div>
             )}
-            <p className="m-0 px-5 pb-4 pt-2 text-[13px] text-ink-3">Maliyet, teklifle aynı para birimindeki seçili maliyetlerin toplamıdır; kur çevirisi yapılmaz.
-              {a.money.some((m) => m.jobs_with_other_currency > 0) ? ` ${a.money.reduce((s, m) => s + m.jobs_with_other_currency, 0)} işte başka para biriminde maliyet var; bu tutarlar toplama girmedi, kâr olduğundan yüksek görünür.` : ''} Marj maliyet üzerinden hesaplanır.</p>
+            <p className="m-0 px-5 pb-4 pt-2 text-[13px] text-ink-3">Maliyet, seçili maliyetlerin Ayarlar → Kurlar'daki kurla teklifin para birimine çevrilmiş toplamıdır.
+              {a.money.some((m) => m.jobs_with_other_currency > 0) ? ` ${a.money.reduce((s, m) => s + m.jobs_with_other_currency, 0)} işte kuru girilmemiş para biriminde maliyet var; bu tutarlar toplama girmedi, kâr olduğundan yüksek görünür.` : ''} Marj maliyet üzerinden hesaplanır.</p>
           </Card>
 
           <Card>

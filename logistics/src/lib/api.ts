@@ -106,6 +106,9 @@ async function downloadAttachment(id: string, name: string): Promise<void> {
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
+type MarginStat = { n: number; avg: number; min: number; max: number } | null
+export type MarginHint = { customer: MarginStat; route: MarginStat; all: MarginStat }
+export type SearchHit = { id: string; reference: string; vessel_name: string | null; stage: string; customer: string | null; mawb: string | null; matched: string }
 export type OpsMailTarget = 'customer' | 'dest_agent' | 'forwarder'
 export type OpsMailKind = 'status_update' | 'pre_alert' | 'pod_request'
 export type OpsMailInfo = { lang: 'tr' | 'en'; can_send: boolean; reason: string | null; name: string | null; to: string[]; cc: string[]; mode: 'reply' | 'new'; reply_subject: string | null; sent: { kind: string; subject: string; to_email: string | null; sent_at: string }[] }
@@ -141,7 +144,8 @@ export const mailApi = {
     return res.blob()
   },
   offerSendPreview: (offerId: string) => authed<{ can_send: boolean; reason: string | null; to: { name: string | null; email: string | null } | null; cc: string[]; subject: string | null }>('GET', `/api/mail/offers/${offerId}/send-preview`),
-  sendOffer: (offerId: string, replyAll: boolean) => authed<{ sent: boolean; to: string; marked: boolean }>('POST', `/api/mail/offers/${offerId}/send`, { reply_all: replyAll }),
+  sendOffer: (offerId: string, replyAll: boolean, attachPdf = false) => authed<{ sent: boolean; to: string; marked: boolean }>('POST', `/api/mail/offers/${offerId}/send`, { reply_all: replyAll, attach_pdf: attachPdf }),
+  reminder: (p: { quote_id?: string; offer_id?: string; dry?: boolean }) => authed<{ sent: boolean; to: string[]; name: string | null; subject: string; body: string; last_sent_at: string | null }>('POST', '/api/mail/reminder', p),
   readOfferReply: (id: string) => authed<{ cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-offer-reply`),
   bookingPreview: (shipmentId: string) => authed<{ can_send: boolean; reason: string | null; party: { id: string; name: string } | null; contacts: { name: string | null; email: string }[]; subject: string | null; body: string | null; already_sent_at: string | null; in_thread: boolean }>('GET', `/api/mail/booking-request/preview?shipment_id=${shipmentId}`),
   sendBooking: (p: { shipment_id: string; subject: string; body: string; again: boolean }) => authed<{ sent: boolean; to: string }>('POST', '/api/mail/booking-request/send', p),
@@ -180,6 +184,10 @@ export function logout(): void {
 
 export const api = {
   dashboard: () => request<DashboardData>('GET', '/dashboard'),
+  fxRates: () => request<{ rates: { currency: string; per_usd: number; updated_at: string; updated_by_name: string | null }[] }>('GET', '/fx-rates'),
+  setFxRate: (currency: string, per_usd: number | null) => request<{ ok: boolean }>('PUT', '/fx-rates', { currency, per_usd }),
+  marginHint: (shipmentId: string) => request<MarginHint>('GET', `/shipments/${shipmentId}/margin-hint`),
+  search: (q: string) => request<{ results: SearchHit[] }>('GET', `/search?q=${encodeURIComponent(q)}`),
   analytics: (days: 30 | 90 | 365) => request<Analytics>('GET', `/analytics?days=${days}`),
   shipments: (scope: 'open' | 'you' | 'closed' | 'all', q = '') =>
     request<{ shipments: ShipmentListRow[] }>('GET', `/shipments?scope=${scope}${q ? `&q=${encodeURIComponent(q)}` : ''}`),
