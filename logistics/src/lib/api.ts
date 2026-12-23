@@ -95,6 +95,16 @@ export type CostCandidate = { id: string; name: string; country: string | null; 
 export type OpsMailTarget = 'customer' | 'dest_agent' | 'forwarder'
 export type OpsMailKind = 'status_update' | 'pre_alert' | 'pod_request'
 export type OpsMailInfo = { can_send: boolean; reason: string | null; name: string | null; to: string[]; cc: string[]; mode: 'reply' | 'new'; reply_subject: string | null; sent: { kind: string; subject: string; to_email: string | null; sent_at: string }[] }
+export type Analytics = {
+  days: number
+  funnel: { stage: string; n: number }[]
+  period: { jobs_opened: number; jobs_closed: number; offers_sent: number; offers_accepted: number; offers_rejected: number; days_to_offer: number | null; days_to_accept: number | null }
+  money: { currency: string; jobs: number; revenue: number; cost: number; jobs_with_other_currency: number }[]
+  upcoming: { id: string; reference: string; vessel_name: string | null; carrier: string | null; flight_no: string | null; flight_date: string; routing: string | null; mawb: string | null }[]
+  risky: { id: string; reference: string; vessel_name: string | null; stage: string; next_step: string | null; waiting_on: string; due: string; days_left: number }[]
+  waiting: { id: string; shipment_id: string; reference: string; party: string; kind: string; requested_at: string; days_waiting: number }[]
+  llm: { month_cost: number; month_calls: number; budget: number | null } | null
+}
 export type OutboxRow = { id: string; kind: string; to_email: string | null; subject: string; body_text: string; sent_at: string; sent_by_name: string | null; attachment_name: string | null }
 export type LlmSpend = { calls: number; cost: number; unpriced: number; month_calls: number; month_cost: number; month_tokens: number }
 export type LlmUsageRow = { id: string; created_at: string; model: string; input_tokens: number; cached_tokens: number; output_tokens: number; reasoning_tokens: number; cost_usd: number | null; mail_subject: string | null; user_name: string | null }
@@ -151,6 +161,7 @@ export function logout(): void {
 
 export const api = {
   dashboard: () => request<DashboardData>('GET', '/dashboard'),
+  analytics: (days: 30 | 90 | 365) => request<Analytics>('GET', `/analytics?days=${days}`),
   shipments: (scope: 'open' | 'you' | 'closed' | 'all', q = '') =>
     request<{ shipments: ShipmentListRow[] }>('GET', `/shipments?scope=${scope}${q ? `&q=${encodeURIComponent(q)}` : ''}`),
   shipment: (id: string) => request<ShipmentDetail>('GET', `/shipments/${id}`),

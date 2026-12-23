@@ -3,6 +3,7 @@ import AppShell from '@/components/AppShell'
 import { useSession } from '@/lib/session'
 import Login from '@/pages/Login'
 import Dashboard from '@/pages/Dashboard'
+import Analytics from '@/pages/Analytics'
 import Jobs from '@/pages/Jobs'
 import NewJobForm from '@/pages/NewJobForm'
 import JobDetail from '@/pages/JobDetail'
@@ -24,6 +25,7 @@ export default function App() {
     <Routes>
       <Route element={<AppShell user={session.user} />}>
         <Route index element={<Dashboard />} />
+        <Route path="gosterge" element={<Analytics />} />
         <Route path="isler" element={<Jobs />} />
         <Route path="isler/:id" element={<JobDetail />} />
         <Route path="isler/:id/duzenle" element={<EditJob />} />

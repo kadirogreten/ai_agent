@@ -73,6 +73,57 @@ router.get('/dashboard', handle(async ({ user }) => {
   return { counts, waiting_on_you: waiting, in_progress: progress }
 }))
 
+// ── Gösterge paneli: sayılar ve süreler (yalnız okur) ───────────────────────
+router.get('/analytics', handle(async ({ user, req }) => {
+  const days = [30, 90, 365].includes(Number(req.query.days)) ? Number(req.query.days) : 30
+  const org = user.orgId
+  const safe = async <T>(p: Promise<T>, fallback: T): Promise<T> => { try { return await p } catch (e) { console.warn('[analytics]', e instanceof Error ? e.message : e); return fallback } }
+  const [funnel, period, money, upcoming, risky, waiting, llm] = await Promise.all([
+    query<Row>(`SELECT s.stage, count(*)::int AS n FROM lg_shipments s WHERE s.org_id = $1 AND ${OPEN} GROUP BY s.stage`, [org]),
+    queryOne<Row>(`
+      SELECT (SELECT count(*)::int FROM lg_shipments s WHERE s.org_id = $1 AND s.created_at >= now() - make_interval(days => $2)) AS jobs_opened,
+             (SELECT count(*)::int FROM lg_shipments s WHERE s.org_id = $1 AND s.stage = 'kapandi' AND s.closed_at >= now() - make_interval(days => $2)) AS jobs_closed,
+             (SELECT count(DISTINCT o.shipment_id)::int FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE s.org_id = $1 AND o.sent_at >= now() - make_interval(days => $2)) AS offers_sent,
+             (SELECT count(DISTINCT o.shipment_id)::int FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE s.org_id = $1 AND o.status = 'accepted' AND o.decided_at >= now() - make_interval(days => $2)) AS offers_accepted,
+             (SELECT count(DISTINCT o.shipment_id)::int FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id WHERE s.org_id = $1 AND o.status = 'rejected' AND o.decided_at >= now() - make_interval(days => $2)) AS offers_rejected,
+             (SELECT round(avg(extract(epoch FROM (f.first_sent - s.created_at)) / 86400)::numeric, 1)::float
+                FROM lg_shipments s JOIN (SELECT shipment_id, min(sent_at) AS first_sent FROM lg_offers WHERE sent_at IS NOT NULL GROUP BY shipment_id) f ON f.shipment_id = s.id
+               WHERE s.org_id = $1 AND f.first_sent >= now() - make_interval(days => $2)) AS days_to_offer,
+             (SELECT round(avg(extract(epoch FROM (o.decided_at - o.sent_at)) / 86400)::numeric, 1)::float
+                FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
+               WHERE s.org_id = $1 AND o.status = 'accepted' AND o.sent_at IS NOT NULL AND o.decided_at >= now() - make_interval(days => $2)) AS days_to_accept`, [org, days]),
+    // Kabul edilen teklifler: satış teklifin para biriminde; maliyet yalnız aynı para birimindeki seçili kalemlerden toplanır (kur çevirisi yok).
+    query<Row>(`
+      SELECT o.currency, count(*)::int AS jobs, sum(o.total)::float AS revenue,
+             COALESCE(sum(c.same_cur), 0)::float AS cost, (count(*) FILTER (WHERE COALESCE(c.other_cur, 0) > 0))::int AS jobs_with_other_currency
+        FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
+        LEFT JOIN LATERAL (SELECT sum(q.amount) FILTER (WHERE q.currency = o.currency) AS same_cur, count(*) FILTER (WHERE q.currency <> o.currency) AS other_cur
+                             FROM lg_cost_quotes q WHERE q.shipment_id = o.shipment_id AND q.selected) c ON true
+       WHERE s.org_id = $1 AND o.status = 'accepted' AND o.decided_at >= now() - make_interval(days => $2)
+       GROUP BY o.currency ORDER BY sum(o.total) DESC`, [org, days]),
+    query<Row>(`
+      SELECT s.id, s.reference, s.vessel_name, b.carrier, b.flight_no, b.flight_date, b.routing, b.mawb
+        FROM lg_bookings b JOIN lg_shipments s ON s.id = b.shipment_id
+       WHERE s.org_id = $1 AND ${OPEN} AND b.flight_date BETWEEN current_date AND current_date + 7 ORDER BY b.flight_date, s.reference LIMIT 20`, [org]),
+    // Riskli: son tarihine 7 gün ve daha az kalmış (ya da geçmiş) ama henüz yola çıkmamış işler.
+    query<Row>(`
+      SELECT s.id, s.reference, s.vessel_name, s.stage, s.next_step, s.waiting_on, COALESCE(s.deadline, s.vessel_eta) AS due, (COALESCE(s.deadline, s.vessel_eta) - current_date)::int AS days_left
+        FROM lg_shipments s
+       WHERE s.org_id = $1 AND s.stage IN ('talep','maliyet','teklif','onay','rezervasyon','toplama','ambar_gumruk')
+         AND COALESCE(s.deadline, s.vessel_eta) IS NOT NULL AND COALESCE(s.deadline, s.vessel_eta) <= current_date + 7
+       ORDER BY due LIMIT 20`, [org]),
+    query<Row>(`
+      SELECT q.id, s.id AS shipment_id, s.reference, p.name AS party, q.kind, q.requested_at, floor(extract(epoch FROM (now() - q.requested_at)) / 86400)::int AS days_waiting
+        FROM lg_cost_quotes q JOIN lg_shipments s ON s.id = q.shipment_id JOIN lg_parties p ON p.id = q.party_id
+       WHERE s.org_id = $1 AND ${OPEN} AND q.status = 'requested' ORDER BY q.requested_at LIMIT 20`, [org]),
+    safe(queryOne<Row>(`
+      SELECT COALESCE((SELECT sum(u.cost_usd) FROM lg_llm_usage u WHERE u.org_id = $1 AND u.created_at >= date_trunc('month', now())), 0)::float AS month_cost,
+             (SELECT count(*)::int FROM lg_llm_usage u WHERE u.org_id = $1 AND u.created_at >= date_trunc('month', now())) AS month_calls,
+             (SELECT l.monthly_budget_usd::float FROM lg_llm_settings l WHERE l.org_id = $1) AS budget`, [org]), null),
+  ])
+  return { days, funnel, period, money, upcoming, risky, waiting, llm }
+}))
+
 // ── Talepler ─────────────────────────────────────────────────────────────────
 router.get('/shipments', handle(async ({ user, req }) => {
   const scope = typeof req.query.scope === 'string' ? req.query.scope : 'open'

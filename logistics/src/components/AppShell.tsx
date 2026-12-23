@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
-import { BookOpen, Box, Mail as MailIcon, CheckCircle2, UserCog, Users as UsersIcon, Globe, Home, List, LogOut, Menu, Plus, Route as RouteIcon, X } from 'lucide-react'
+import { BookOpen, Box, Mail as MailIcon, CheckCircle2, UserCog, Users as UsersIcon, Globe, Home, List, LogOut, Menu, Plus, Route as RouteIcon, X, BarChart3 } from 'lucide-react'
 import { logout } from '@/lib/api'
 import type { SessionUser } from '@/lib/session'
 import { LinkButton } from '@/design/ui'
@@ -8,6 +8,7 @@ import { LinkButton } from '@/design/ui'
 type Item = { to: string; label: string; icon: ReactNode; soon?: boolean }
 const MAIN: Item[] = [
   { to: '/', label: 'Ana sayfa', icon: <Home size={17} aria-hidden /> },
+  { to: '/gosterge', label: 'Gösterge paneli', icon: <BarChart3 size={17} aria-hidden /> },
   { to: '/isler', label: 'İşler', icon: <List size={17} aria-hidden /> },
   { to: '/onaylar', label: 'Onaylar', icon: <CheckCircle2 size={17} aria-hidden /> },
   { to: '/eposta', label: 'E-posta', icon: <MailIcon size={17} aria-hidden /> },
