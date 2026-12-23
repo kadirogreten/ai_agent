@@ -51,7 +51,7 @@ function AddForm({ onDone, onCancel }: { onDone: (u: OrgUser, pw: string) => voi
 }
 
 /** Kullanıcılar: yalnız yönetici görür. Şifreyi yönetici belirlemez; sistem geçici şifre üretir. */
-export default function Users() {
+export default function Users({ embedded = false }: { embedded?: boolean }) {
   const list = useAsync(() => usersApi.list(), [])
   const [adding, setAdding] = useState(false)
   const [temp, setTemp] = useState<{ name: string; email: string; password: string } | null>(null)
@@ -86,8 +86,15 @@ export default function Users() {
 
   return (
     <>
-      <PageHeader title="Kullanıcılar" desc="Sisteme kimlerin girebildiği. Yeni kullanıcıya geçici şifre üretilir; ilk girişte kendi şifresini belirler."
-        actions={<Button onClick={() => { setTemp(null); setAdding(true) }}><Plus size={16} aria-hidden /> Kullanıcı ekle</Button>} />
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="m-0 text-[15px] text-ink-2">Sisteme kimlerin girebildiği. Yeni kullanıcıya geçici şifre üretilir; ilk girişte kendi şifresini belirler.</p>
+          <Button onClick={() => { setTemp(null); setAdding(true) }}><Plus size={16} aria-hidden /> Kullanıcı ekle</Button>
+        </div>
+      ) : (
+        <PageHeader title="Kullanıcılar" desc="Sisteme kimlerin girebildiği. Yeni kullanıcıya geçici şifre üretilir; ilk girişte kendi şifresini belirler."
+          actions={<Button onClick={() => { setTemp(null); setAdding(true) }}><Plus size={16} aria-hidden /> Kullanıcı ekle</Button>} />
+      )}
       {temp && <TempPassword {...temp} onClose={() => setTemp(null)} />}
       {error && <p role="alert" className="m-0 text-sm text-bad">{error}</p>}
       {list.status === 'error' && <ErrorState message={list.error.message} onRetry={list.reload} />}

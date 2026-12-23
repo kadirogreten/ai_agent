@@ -57,7 +57,6 @@ export default function AppShell({ user }: { user: SessionUser }) {
         <div className="mt-auto flex flex-col gap-0.5 border-t border-line pt-2.5">
           <NavItem item={{ to: '/ayarlar', label: 'Ayarlar', icon: <SettingsIcon size={17} aria-hidden /> }} onNavigate={close} />
           <NavItem item={{ to: '/baslangic', label: 'Başlangıç rehberi', icon: <BookOpen size={17} aria-hidden /> }} onNavigate={close} />
-          {user.role === 'admin' && <NavItem item={{ to: '/kullanicilar', label: 'Kullanıcılar', icon: <UsersIcon size={17} aria-hidden /> }} onNavigate={close} />}
           <NavItem item={{ to: '/hesap', label: 'Hesabım', icon: <UserCog size={17} aria-hidden /> }} onNavigate={close} />
           <button type="button" onClick={logout}
             className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium text-ink-2 hover:bg-subtle">
