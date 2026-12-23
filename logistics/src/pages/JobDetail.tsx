@@ -10,6 +10,7 @@ import JobOps from './JobOps'
 import JobDocs from './JobDocs'
 import JobThreads from './JobThreads'
 import ModaltransPanel from './ModaltransPanel'
+import JobOverview from './JobOverview'
 import { dueLabel, fmtDate, fmtKg, routeLabel, serviceLabel, stageIndex, statusOf } from '@/lib/format'
 
 function KV({ rows }: { rows: [string, React.ReactNode][] }) {
@@ -111,6 +112,7 @@ export default function JobDetail() {
               <span className="text-sm text-ink-2">{s.next_step ?? '—'}</span>
             </div>
           </Card>
+          <JobOverview detail={d.data} />
           <ModaltransPanel detail={d.data} onChanged={d.reload} />
 
           <Card>
@@ -121,6 +123,7 @@ export default function JobDetail() {
                 ['Teslim', s.delivery_mode === 'vessel' ? `Gemiye teslim · ${s.dest_port ?? '?'}` : 'Havalimanı teslim'],
                 ['Varış havalimanı', s.dest_airport ?? '—'], ['Gemi ETA', fmtDate(s.vessel_eta)], ['Deadline', fmtDate(s.deadline)],
                 ['Kargo türü', s.cargo_type === 'general' ? 'Genel kargo' : s.cargo_type === 'dg' ? 'Tehlikeli madde (DG)' : 'Belirtilmedi'],
+                ['Rota', routeLabel(s)], ['İstiflenebilir', s.stackable == null ? 'Belirtilmedi' : s.stackable ? 'Evet' : 'Hayır'], ['Uçuş tercihi', s.flight_preference ?? '—'],
               ]} />
               {s.notes && <p className="m-0 text-sm text-ink-2">{s.notes}</p>}
             </div>

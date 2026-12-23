@@ -7,7 +7,7 @@ import type { ShipmentDetail } from '@/lib/types'
 import { Card, EmptyState, ErrorState, Loading } from '@/design/ui'
 import { MailItem } from './Mail'
 
-const OUT_KIND: Record<string, string> = {
+export const OUT_KIND: Record<string, string> = {
   missing_info: 'Eksik bilgi isteği', job_created: 'İş açıldı bildirimi', cost_request: 'Maliyet sorgusu', offer: 'Teklif', offer_ack: 'Onay sonrası ara yanıt',
   booking_request: 'Rezervasyon talebi', schedule_confirm: 'Uçuş programı onayı', flight_info: 'Uçuş bilgisi', dob_request: 'DOB sorgusu', pre_alert: 'Pre-alert',
   status_update: 'Durum bildirimi', pod_request: 'POD talebi', other: 'Gönderilen mail',

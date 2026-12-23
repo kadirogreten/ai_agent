@@ -38,7 +38,7 @@ export function modaltransBooking(d: Src): MtBooking {
   if (w.incomplete || volIncomplete) warnings.push('Bazı satırlarda ölçü veya ağırlık eksik; toplamlar eksik veriye dayanıyor.')
   if (s.cargo_type === 'dg') warnings.push('Tehlikeli madde: Commodity Type alanını Modaltrans\'ta elle seçin.')
   const descs = [...new Set(d.items.map((i) => i.description.trim()).filter(Boolean))]
-  const commodity = descs.length ? descs.join(', ').slice(0, 500) : s.vessel_name ? `SHIP SPARES IN TRANSIT - MV ${s.vessel_name}` : 'SHIP SPARES IN TRANSIT'
+  const commodity = descs.length ? descs.join(', ').slice(0, 500) : s.vessel_name ? `SHIP SPARES IN TRANSIT - MV ${s.vessel_name.replace(/^\s*M[\/.]?[VT]\.?\s+/i, '')}` : 'SHIP SPARES IN TRANSIT'
   return {
     general: [
       { label: 'Customer', value: s.customer?.name ?? '', hint: 'Listeden seçilir' },
