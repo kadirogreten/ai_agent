@@ -374,8 +374,10 @@ export default function JobOffer({ detail, onChanged }: { detail: ShipmentDetail
               <SectionTitle>Müşteriye ara yanıt</SectionTitle>
               {ackOpen ? <ReplyComposer mailId={cur.customer_reply.message_id} kind="offer_ack" onSent={() => { offers.reload(); onChanged() }} onClose={() => setAckOpen(false)} />
                 : (<>
-                  <span className="text-sm text-ink-2">Müşteriyi bekletmemek için: onayına teşekkür eden ve uçuş ile teslim bilgisinin forwarder teyidi gelince paylaşılacağını söyleyen kısa bir yanıt. Tarih sözü vermez.</span>
-                  <div><Button variant="secondary" onClick={() => setAckOpen(true)}>Ara yanıtı hazırla</Button></div>
+                  {cur.customer_reply.ack_sent_at
+                    ? <span role="status" className="rounded-lg border border-ok bg-ok-bg px-3 py-2 text-sm text-ok">Ara yanıt gönderildi · {fmtDate(cur.customer_reply.ack_sent_at)}</span>
+                    : <span className="text-sm text-ink-2">Müşteriyi bekletmemek için: onayına teşekkür eden ve uçuş ile teslim bilgisinin forwarder teyidi gelince paylaşılacağını söyleyen kısa bir yanıt. Tarih sözü vermez.</span>}
+                  <div><Button variant="secondary" onClick={() => setAckOpen(true)}>{cur.customer_reply.ack_sent_at ? 'Yeniden gönder' : 'Ara yanıtı hazırla'}</Button></div>
                 </>)}
             </div>
           </Card>

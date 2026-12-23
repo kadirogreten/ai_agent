@@ -81,7 +81,7 @@ export type Offer = {
   valid_until: string | null; revision_reason: string | null; created_by_name: string | null; approved_by_name: string | null
   created_at: string; submitted_at: string | null; approved_at: string | null; sent_at: string | null; decided_at: string | null
   /** Müşterinin bu teklife son yanıtı (mail) ve varsa yapay zekânın okuduğu karar. */
-  customer_reply?: { message_id: string; received_at: string | null; from_email: string | null; preview: string | null; read: boolean; reply: OfferReply | null } | null
+  customer_reply?: { message_id: string; received_at: string | null; from_email: string | null; preview: string | null; read: boolean; reply: OfferReply | null; ack_sent_at: string | null } | null
 }
 
 export type Approval = {

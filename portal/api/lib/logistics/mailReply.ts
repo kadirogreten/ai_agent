@@ -103,9 +103,14 @@ export function buildFlightInfo(p: { reference: string; vessel_name: string | nu
   const name = firstLine(p.to_name).slice(0, 80)
   const vessel = bareVesselName(p.vessel_name)
   const d = p.flight_date && /^\d{4}-\d{2}-\d{2}/.test(p.flight_date) ? p.flight_date.slice(0, 10).split('-').reverse().join('.') : null
-  const flight = [firstLine(p.carrier), firstLine(p.flight_no)].filter(Boolean).join(' ')
+  // Uçuş numarası havayolu koduyla başlıyorsa (KE955) havayolu ayrıca yazılmaz: "KE KE955" olmasın.
+  const fno = firstLine(p.flight_no), car = firstLine(p.carrier)
+  const flight = fno && car && fno.toUpperCase().startsWith(car.toUpperCase()) ? fno : [car, fno].filter(Boolean).join(' ')
+  // ETD/ETA forwarder'ın yazdığı gibi gelir ("28 13:55", "28.DEC.2026 / 20:05"); tarih zaten ayrı yazıldığı için yalnız saat alınır.
+  const hhmm = (v: string | null) => /\b([01]?\d|2[0-3]):[0-5]\d\b/.exec(firstLine(v))?.[0] ?? null
+  const etdTime = hhmm(p.etd)
   const rows: [string, string, string | null][] = [
-    ['Uçuş', 'Flight', flight || null], ['Uçuş tarihi', 'Flight date', d ? `${d}${p.etd ? ` (ETD ${firstLine(p.etd)})` : ''}` : firstLine(p.etd) || null],
+    ['Uçuş', 'Flight', flight || null], ['Uçuş tarihi', 'Flight date', d ? `${d}${etdTime ? ` (ETD ${etdTime})` : ''}` : firstLine(p.etd) || null],
     ['Tahmini varış', 'Estimated arrival', firstLine(p.eta) ? `${firstLine(p.eta)}${p.dest_airport ? ` · ${firstLine(p.dest_airport)}` : ''}` : null],
     ['Rota', 'Routing', firstLine(p.routing) || null], ['MAWB', 'MAWB', firstLine(p.mawb) || null],
   ]
@@ -138,6 +143,6 @@ export function validateReply(b: { subject?: unknown; body?: unknown; kind?: unk
   const body = typeof b.body === 'string' ? b.body.replace(/\r\n?/g, '\n').trim() : ''
   if (!subject || subject.length > 250 || /[\r\n]/.test(subject)) errors.push('Konu 1–250 karakter, tek satır olmalı')
   if (body.length < 10 || body.length > 5000) errors.push('Mail metni 10–5000 karakter olmalı')
-  const kind = b.kind === 'missing_info' || b.kind === 'job_created' ? b.kind : 'other'
+  const kind = b.kind === 'missing_info' || b.kind === 'job_created' || b.kind === 'offer_ack' || b.kind === 'flight_info' ? b.kind : 'other'
   return errors.length ? { ok: false, errors } : { ok: true, subject, body, kind }
 }

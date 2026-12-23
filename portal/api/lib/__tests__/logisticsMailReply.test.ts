@@ -87,7 +87,7 @@ describe('buildFlightInfo', () => {
     const d = buildFlightInfo({ ...f, lang: 'tr' })
     expect(d.kind).toBe('flight_info')
     expect(d.body).toContain('- Uçuş: Korean Air KE9575')
-    expect(d.body).toContain('- Uçuş tarihi: 26.12.2026 (ETD 26 Dec 23:10)')
+    expect(d.body).toContain('- Uçuş tarihi: 26.12.2026 (ETD 23:10)')
     expect(d.body).toContain('- MAWB: 180-46137276')
     expect(d.body).toContain('Gemiye teslim tarihini, kargo varış havalimanına ulaşıp gümrük işlemleri tamamlandığında (Casablanca) ayrıca teyit edeceğiz.')
   })
@@ -95,5 +95,14 @@ describe('buildFlightInfo', () => {
     const d = buildFlightInfo({ ...f, lang: 'en', mawb: null, eta: null, routing: null, to_name: null })
     expect(d.body).not.toMatch(/MAWB|Estimated arrival|Routing/)
     expect(d.body).toContain('- Flight: Korean Air KE9575'); expect(d.body).toContain('Dear Sir/Madam,')
+  })
+})
+
+describe('buildFlightInfo: gerçek teyit biçimi', () => {
+  it('havayolu kodunu yinelemez, ETD\'den yalnız saati alır', () => {
+    const d = buildFlightInfo({ ...base, vessel_name: 'MV BOZBURUN M', carrier: 'KE', flight_no: 'KE955', flight_date: '2026-12-28', routing: 'ICN-CMN', mawb: '180-66626464', etd: '28 13:55', eta: '28.DEC.2026 / 20:05',
+      dest_airport: 'CMN', dest_port: 'Casablanca', delivery_mode: 'vessel', lang: 'tr' })
+    expect(d.body).toContain('- Uçuş: KE955\n'); expect(d.body).not.toContain('KE KE955')
+    expect(d.body).toContain('- Uçuş tarihi: 28.12.2026 (ETD 13:55)')
   })
 })

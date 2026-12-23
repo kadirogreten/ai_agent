@@ -137,7 +137,8 @@ router.delete('/quotes/:id', handle(async ({ user, req }) => {
 // ── Teklifler ───────────────────────────────────────────────────────────────
 const OFFER_SQL = `
   SELECT o.*, cu.full_name AS created_by_name, au.full_name AS approved_by_name,
-         (SELECT json_build_object('message_id', m.id, 'received_at', m.received_at, 'from_email', m.from_email, 'preview', m.body_preview, 'read', m.offer_reply_read_at IS NOT NULL, 'reply', m.offer_reply)
+         (SELECT json_build_object('message_id', m.id, 'received_at', m.received_at, 'from_email', m.from_email, 'preview', m.body_preview, 'read', m.offer_reply_read_at IS NOT NULL, 'reply', m.offer_reply,
+                                   'ack_sent_at', (SELECT max(x.sent_at) FROM lg_mail_outbox x WHERE x.reply_to_id = m.id AND x.kind = 'offer_ack'))
             FROM lg_mail_messages m WHERE m.offer_id = o.id AND m.removed_at IS NULL ORDER BY m.received_at DESC NULLS LAST LIMIT 1) AS customer_reply
     FROM lg_offers o LEFT JOIN users cu ON cu.id = o.created_by LEFT JOIN users au ON au.id = o.approved_by`
 

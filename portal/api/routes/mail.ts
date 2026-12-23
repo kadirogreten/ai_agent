@@ -18,7 +18,7 @@ import { loadShipment } from './logistics.js'
 import { afterQuoteChange, applyOfferTransition, contextOf, shipmentOf } from './logisticsCommercial.js'
 import { renderCostRequest } from '../lib/logistics/offer.js'
 import { airportForPort, contactEmails, contactList, countryKey, personalizeGreeting } from '../lib/logistics/geo.js'
-import { renderBookingRequest } from '../lib/logistics/bookingRequest.js'
+import { renderBookingRequest, renderScheduleConfirm } from '../lib/logistics/bookingRequest.js'
 import { bookingFromExtraction, bookingPatch, buildBookingConfirmRequest, type BookingConfirm, type BookingFields } from '../lib/logistics/bookingConfirm.js'
 import { buildOfferReplyRequest, isOfferRecipient, offerReplyFromExtraction, type OfferReply } from '../lib/logistics/offerReply.js'
 import { FEE_BASES, buildCostRequest, costFromExtraction, matchQuoteSender, unitKey, type CostSuggestion, type FeeBasis, type FeeRules } from '../lib/logistics/costExtract.js'
@@ -398,6 +398,12 @@ function quoteHeader(m: ReplySource): string {
   return [`<b>From:</b> ${escHtml(`${m.from_name ?? ''} <${m.from_email ?? ''}>`.trim())}`, when ? `<b>Sent:</b> ${escHtml(when)}` : '', `<b>Subject:</b> ${escHtml(m.subject ?? '')}`].filter(Boolean).join('<br>')
 }
 
+/** Bu maile, bu türden bir yanıt daha önce gönderildiyse zamanı (yoksa null). Arayüz "yeniden gönder" uyarısını buna göre gösterir. */
+async function sentAt(mailId: string, kind: string): Promise<Date | null> {
+  const r = await queryOne<{ sent_at: Date }>('SELECT sent_at FROM lg_mail_outbox WHERE reply_to_id = $1 AND kind = $2 ORDER BY sent_at DESC LIMIT 1', [mailId, kind])
+  return r?.sent_at ?? null
+}
+
 /** Yanıt taslağı: işin eksik bilgi listesinden kalıpla üretilir (yapay zekâ kullanılmaz, ücret doğmaz). */
 router.get('/messages/:id/reply-draft', handle(async ({ user, req }) => {
   const m = await replySource(user.orgId, req.params.id)
@@ -414,11 +420,11 @@ router.get('/messages/:id/reply-draft', handle(async ({ user, req }) => {
     if (!bk?.flight_no && !bk?.flight_date) throw new HttpError(409, 'Rezervasyon kaydında uçuş bilgisi yok; önce forwarder teyidini işleyin ya da Operasyon sekmesinden girin')
     return { draft: buildFlightInfo({ ...common, dest_airport: (d.shipment.dest_airport as string | null) ?? null, dest_port: (d.shipment.dest_port as string | null) ?? null, delivery_mode: d.shipment.delivery_mode as string,
       carrier: bk.carrier, flight_no: bk.flight_no, flight_date: bk.flight_date, routing: bk.routing, mawb: bk.mawb, etd: cf?.booking_confirm?.etd ?? null, eta: cf?.booking_confirm?.eta ?? null }),
-      to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: null, removed: !!m.removed_at }
+      to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: await sentAt(m.id, 'flight_info'), removed: !!m.removed_at }
   }
   if (req.query.kind === 'offer_ack') {
     const booked = await queryOne(`SELECT 1 AS x FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' LIMIT 1`, [m.shipment_id])
-    return { draft: buildOfferAck({ ...common, booking_sent: !!booked }), to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: m.replied_at, removed: !!m.removed_at }
+    return { draft: buildOfferAck({ ...common, booking_sent: !!booked }), to: { name: m.from_name, email: m.from_email }, cc: m.cc_emails ?? [], replied_at: await sentAt(m.id, 'offer_ack'), removed: !!m.removed_at }
   }
   const draft = buildReply({ reference: String(d.shipment.reference), vessel_name: (d.shipment.vessel_name as string | null) ?? null, checklist: d.checklist,
     to_name: m.from_name, original_subject: m.subject, sender_name: who?.full_name ?? '', org_name: who?.org_name ?? '', lang })
@@ -449,13 +455,31 @@ router.get('/messages/:id/booking-pdf', async (req: Request, res: Response) => {
   }
 })
 
+/**
+ * Giden maili kaydeder. Mail çoktan gitmiş olduğu için kayıt hiçbir koşulda isteği başarısız saymamalı:
+ * tür veritabanında henüz tanımlı değilse (göç çalıştırılmamış) "other" olarak yazılır.
+ */
+async function recordOutbox(o: { orgId: string; accountId: string; shipmentId: string | null; replyToId?: string | null; partyId?: string | null; kind: string; to: string | null; subject: string; body: string; userId: string; attachment?: string | null }): Promise<void> {
+  const run = (kind: string) => query(
+    `INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, reply_to_id, party_id, kind, to_email, subject, body_text, sent_by, attachment_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+    [o.orgId, o.accountId, o.shipmentId, o.replyToId ?? null, o.partyId ?? null, kind, o.to, o.subject, o.body, o.userId, o.attachment ?? null])
+  try { await run(o.kind) } catch (e) {
+    try { await run('other') } catch (e2) { console.error('[mail] giden kaydı yazılamadı', o.kind, e2 instanceof Error ? e2.message : e2) }
+    console.warn('[mail] giden türü kaydedilemedi, "other" yazıldı:', o.kind, e instanceof Error ? e.message : e)
+  }
+}
+
 /** Onaylanan yanıtı, özgün mailin yanıtı olarak bağlı kutudan gönderir. */
 router.post('/messages/:id/reply', handle(async ({ user, req }) => {
   const m = await replySource(user.orgId, req.params.id)
   const b = (req.body ?? {}) as Row
   const v = validateReply(b)
   if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
-  if (m.replied_at && b.again !== true) throw new HttpError(409, 'Bu maile daha önce yanıt gönderildi')
+  // Çift gönderim koruması yalnız ilk yanıt türleri için (eksik bilgi / iş açıldı). Ara yanıt ve uçuş bilgisi aynı zincire
+  // sonradan eklenen, beklenen yanıtlardır; aynı türden ikincisi gönderilmek istenirse sorulur.
+  const followUp = v.kind === 'offer_ack' || v.kind === 'flight_info'
+  const sameKind = followUp ? await queryOne(`SELECT 1 AS x FROM lg_mail_outbox WHERE reply_to_id = $1 AND kind = $2 LIMIT 1`, [m.id, v.kind]) : null
+  if ((followUp ? !!sameKind : !!m.replied_at) && b.again !== true) throw new HttpError(409, followUp ? 'Bu bilgi müşteriye daha önce gönderildi; yeniden göndermek için onaylayın' : 'Bu maile daha önce yanıt gönderildi', ['again'])
   if (m.removed_at) throw new HttpError(409, 'Mail posta kutusundaki klasörde artık yok; yanıtı kendi postanızdan gönderin')
   if (!m.from_email) throw new HttpError(409, 'Gönderenin adresi bilinmiyor')
   // Ek, gönderimden önce üretilir: PDF üretilemezse mail hiç gitmez.
@@ -473,8 +497,7 @@ router.post('/messages/:id/reply', handle(async ({ user, req }) => {
       ...(pdf ? { attachments: [{ '@odata.type': '#microsoft.graph.fileAttachment', name: pdf.name, contentType: 'application/pdf', contentBytes: pdf.data.toString('base64') }] } : {}),
     },
   })
-  await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, reply_to_id, kind, to_email, subject, body_text, sent_by, attachment_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-    [user.orgId, account.id, m.shipment_id, m.id, v.kind, replyAll ? [m.from_email, ...m.cc_emails].join(', ') : m.from_email, v.subject, v.body, user.userId, pdf?.name ?? null])
+  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: m.shipment_id, replyToId: m.id, kind: v.kind, to: replyAll ? [m.from_email, ...m.cc_emails].join(', ') : m.from_email, subject: v.subject, body: v.body, userId: user.userId, attachment: pdf?.name ?? null })
   await query('UPDATE lg_mail_messages SET replied_at = now() WHERE id = $1', [m.id])
   console.log('[mail] yanıt gönderildi', m.id, v.kind, 'yapan', user.userId)
   return { sent: true, to: m.from_email, attachment: pdf?.name ?? null }
@@ -1105,7 +1128,66 @@ router.get('/booking-confirm', handle(async ({ user, req }) => {
   // Müşteriye uçuş bilgisi, onun son mailine yanıt olarak gider.
   const customer = await queryOne<{ id: string }>(
     `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [user.orgId, sid])
-  return { reply: reply ?? null, requested_at: requested?.sent_at ?? null, customer_mail_id: customer?.id ?? null }
+  const sched = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'schedule_confirm' ORDER BY sent_at DESC LIMIT 1`, [sid])
+  const info = await queryOne<{ sent_at: Date; to_email: string | null }>(`SELECT sent_at, to_email FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'flight_info' ORDER BY sent_at DESC LIMIT 1`, [sid])
+  return { reply: reply ?? null, requested_at: requested?.sent_at ?? null, customer_mail_id: customer?.id ?? null, schedule_confirmed_at: sched?.sent_at ?? null, flight_info_sent_at: info?.sent_at ?? null, flight_info_to: info?.to_email ?? null }
+}))
+
+// ── Forwarder'a uçuş programı onayı + consignee ─────────────────────────────
+
+async function scheduleDraft(orgId: string, userId: string, shipmentId: string) {
+  const s = await shipmentOf(orgId, shipmentId)
+  const m = await queryOne<{ id: string; subject: string | null; provider_message_id: string; from_name: string | null; from_email: string | null; body_text: string | null; received_at: Date | null; booking_confirm: BookingConfirm | null }>(
+    `SELECT id, subject, provider_message_id, from_name, from_email, body_text, received_at, booking_confirm FROM lg_mail_messages
+      WHERE org_id = $1 AND shipment_id = $2 AND booking_reply AND removed_at IS NULL ORDER BY received_at DESC NULLS LAST LIMIT 1`, [orgId, s.id])
+  const sent = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'schedule_confirm' ORDER BY sent_at DESC LIMIT 1`, [s.id])
+  const c = m?.booking_confirm ?? null
+  if (!m || !c) return { can_send: false, reason: null as string | null, mail: m, subject: null, body: null, has_consignee: false, already_sent_at: sent?.sent_at ?? null, shipment: s, to: null as string | null }
+  const bk = await queryOne<{ forwarder_party_id: string | null; consignee_block: string | null; dest_agent: string | null }>(
+    `SELECT b.forwarder_party_id, a.consignee_block, a.name AS dest_agent FROM lg_bookings b LEFT JOIN lg_parties a ON a.id = b.dest_agent_party_id WHERE b.shipment_id = $1`, [s.id])
+  // Consignee: işte özel olarak yazılmışsa o, yoksa rezervasyonda seçili varış acentasının kayıtlı bilgisi.
+  const consignee = ((s.consignee_block as string | null) ?? '').trim() || (bk?.consignee_block ?? '').trim() || null
+  const fwd = bk?.forwarder_party_id ? await queryOne<{ contacts: unknown }>('SELECT contacts FROM lg_parties WHERE id = $1 AND org_id = $2', [bk.forwarder_party_id, orgId]) : null
+  const contacts = contactList(fwd?.contacts)
+  const quoteMail = await queryOne<{ cost_suggestion: { weight_break?: string | null } | null }>(
+    `SELECT m.cost_suggestion FROM lg_mail_messages m JOIN lg_cost_quotes q ON q.id = m.quote_id WHERE q.shipment_id = $1 AND q.selected AND q.kind = 'airfreight' ORDER BY m.received_at DESC NULLS LAST LIMIT 1`, [s.id])
+  const who = await queryOne<{ full_name: string; org_name: string }>('SELECT u.full_name, o.name AS org_name FROM users u JOIN organizations o ON o.id = u.org_id WHERE u.id = $1', [userId])
+  const ctx = await contextOf(s)
+  const a = await accountOf(orgId)
+  const body = renderScheduleConfirm({
+    reference: ctx.reference, contact_name: contacts.length === 1 ? contacts[0].name : (m.from_name ?? null), carrier: c.carrier, flight_no: c.flight_no, flight_date: c.flight_date, etd: c.etd, eta: c.eta, routing: c.routing,
+    mawb: c.mawb, pickup_date: c.pickup_date, consignee_block: consignee, ask_rate: c.rate_confirmed === 'not_addressed', weight_break: quoteMail?.cost_suggestion?.weight_break ?? null,
+    chargeable_kg: ctx.chargeable_kg, sender_name: who?.full_name ?? '', org_name: who?.org_name ?? '',
+  })
+  const reason = !a?.refresh_token_enc ? 'Posta kutusu bağlı değil' : c.declined ? 'Forwarder rezervasyon yapamadığını bildirdi' : null
+  return { can_send: !reason, reason, mail: m, subject: replySubject(m.subject, ctx.reference), body, has_consignee: !!consignee, already_sent_at: sent?.sent_at ?? null, shipment: s, to: m.from_email }
+}
+
+router.get('/schedule-confirm/preview', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  const d = await scheduleDraft(user.orgId, user.userId, sid)
+  return { can_send: d.can_send, reason: d.reason, to: d.to, subject: d.subject, body: d.body, has_consignee: d.has_consignee, already_sent_at: d.already_sent_at }
+}))
+
+router.post('/schedule-confirm/send', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  const sid = typeof b.shipment_id === 'string' ? b.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  const v = validateReply({ subject: b.subject, body: b.body })
+  if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
+  const d = await scheduleDraft(user.orgId, user.userId, sid)
+  if (!d.can_send || !d.mail) throw new HttpError(409, d.reason ?? 'Onaylanacak bir uçuş programı yok')
+  if (d.already_sent_at && b.again !== true) throw new HttpError(409, 'Bu iş için uçuş programı onayı daha önce gönderildi')
+  const { token, account } = await accessTokenFor(user.orgId)
+  const quoted = d.mail.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader({ ...d.mail, cc_emails: [] } as unknown as ReplySource)}</div>${textToHtml(d.mail.body_text.slice(0, 20_000))}` : ''
+  await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(d.mail.provider_message_id)}/reply`, { message: { subject: v.subject, body: { contentType: 'html', content: `${textToHtml(v.body)}${quoted}` } } })
+  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: d.shipment.id as string, replyToId: d.mail.id, kind: 'schedule_confirm', to: d.to, subject: v.subject, body: v.body, userId: user.userId })
+  // Consignee bilgisi gönderilmediyse top bizde kalır: forwarder AWB'yi kesmek için bunu bekler.
+  if (d.has_consignee) await query(`UPDATE lg_shipments SET waiting_on = 'external', next_step = 'Uçuş programı onaylandı; forwarder''dan toplama ve AWB kopyası bekleniyor' WHERE id = $1 AND stage = 'rezervasyon'`, [d.shipment.id])
+  else await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Uçuş programı onaylandı ama consignee bilgisi gönderilmedi; varış acentasını seçip forwarder''a iletin' WHERE id = $1 AND stage = 'rezervasyon'`, [d.shipment.id])
+  console.log('[mail] uçuş programı onayı gönderildi', d.shipment.reference, 'yapan', user.userId)
+  return { sent: true, to: d.to }
 }))
 
 export default router

@@ -50,3 +50,32 @@ export function renderBookingRequest(p: BookingRequestInput): string {
   ]
   return L.join('\n').trim()
 }
+
+/**
+ * Forwarder uçuş programı önerip onay ve alıcı (consignee) bilgisi istediğinde gidecek yanıt: programı onaylar,
+ * varış acentasının consignee bilgisini verir ve hâlâ açık olan fiyat sorusunu yineler. Consignee yoksa uydurulmaz.
+ */
+export function renderScheduleConfirm(p: {
+  reference: string; contact_name: string | null
+  carrier: string | null; flight_no: string | null; flight_date: string | null; etd: string | null; eta: string | null; routing: string | null; mawb: string | null; pickup_date: string | null
+  consignee_block: string | null; ask_rate: boolean; weight_break: string | null; chargeable_kg: number | null
+  sender_name: string; org_name: string
+}): string {
+  const name = one(p.contact_name).slice(0, 80)
+  const flight = [one(p.flight_no) || one(p.carrier), dmy(p.flight_date)].filter(Boolean).join(' / ')
+  const cnee = (p.consignee_block ?? '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 12)
+  const L = [
+    name ? `Dear ${name},` : 'Dear Sir/Madam,', '',
+    'Thank you. The schedule below is fine; please proceed with the booking and pickup.', '',
+    `Our reference: ${p.reference}`,
+    ...(p.mawb ? [`MAWB: ${one(p.mawb)}`] : []),
+    ...(flight ? [`Flight: ${flight}${p.routing ? ` (${one(p.routing)})` : ''}`] : []),
+    ...(p.etd || p.eta ? [`ETD / ETA: ${[one(p.etd), one(p.eta)].filter(Boolean).join(' / ')}`] : []),
+    ...(p.pickup_date ? [`Pickup: ${dmy(p.pickup_date)}`] : []), '',
+    ...(cnee.length ? ['Consignee details:', ...cnee] : ['Consignee details will follow shortly.']),
+    ...(p.ask_rate && weightBreakAbove(p.weight_break, p.chargeable_kg) ? ['', `Please also confirm that the quoted rate (${one(p.weight_break)} kg bracket) applies to our chargeable weight of ${p.chargeable_kg} kg.`] : []),
+    '', 'Kindly send us the MAWB/HAWB copies once issued and confirm when the cargo is picked up.',
+    '', 'Best regards,', p.sender_name, p.org_name,
+  ]
+  return L.join('\n').trim()
+}
