@@ -34,7 +34,7 @@ async function partyInOrg(orgId: string, id: string | null, label: string): Prom
 }
 
 /** Aşama, bekleme durumu ve sıradaki adım kilometre taşlarından yeniden hesaplanır. */
-async function syncFlow(shipmentId: string): Promise<void> {
+export async function syncFlow(shipmentId: string): Promise<void> {
   const ms = await query<{ kind: string; occurred_at: Date | string }>('SELECT kind, occurred_at FROM lg_milestones WHERE shipment_id = $1', [shipmentId])
   const f = flowFromMilestones(ms.map((m) => ({ kind: m.kind, occurred_at: new Date(m.occurred_at).toISOString() })) as MilestoneRow[])
   await query(

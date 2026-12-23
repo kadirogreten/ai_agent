@@ -6,6 +6,7 @@ import type { DocKind } from '@shared/ops'
 import type { JobDraft, LlmPrices, LlmUsage } from '@shared/mailExtract'
 import type { ReplyDraft } from '@shared/mailReply'
 import type { CostSuggestion } from '@shared/costExtract'
+import type { OpsUpdate } from '@shared/opsUpdate'
 import type { BookingConfirm } from '@shared/bookingConfirm'
 import type { OpsData } from './types'
 import type { Approval, CostQuote, DashboardData, Offer, Party, PartyActivity, PartyBody, PortAirport, ShipmentDetail, ShipmentListRow } from './types'
@@ -92,9 +93,22 @@ export type MailMessage = {
   shipment: { id: string; reference: string; vessel_name: string | null } | null
 }
 export type CostCandidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; contacts: { name: string | null; email: string }[]; already_asked: boolean; in_origin: boolean }
+export type MailAttachment = { id: string; name: string; content_type: string | null; size_bytes: number; doc_kind: string | null; skipped_reason: string | null; available: boolean; subject: string | null; from_name: string | null; from_email: string | null; received_at: string | null }
+export type OpsUpdateRow = { message_id: string; from_name: string | null; from_email: string | null; subject: string | null; received_at: string | null; preview: string | null; read: boolean; update: OpsUpdate | null; applied: string[]; has_attachments: boolean }
+/** Eki oturum anahtarıyla indirir ve tarayıcının indirme penceresini açar (adres çubuğuna anahtar yazılmaz). */
+async function downloadAttachment(id: string, name: string): Promise<void> {
+  const s = getSession()
+  if (!s) throw new ApiError(401, 'Oturum gerekli')
+  const res = await fetch(`/api/mail/attachments/${id}/download`, { headers: { Authorization: `Bearer ${s.token}` } }).catch(() => null)
+  if (!res) throw new ApiError(0, 'Sunucuya ulaşılamadı')
+  if (!res.ok) { const j = await res.json().catch(() => ({})) as { error?: string }; throw new ApiError(res.status, j.error ?? 'Dosya indirilemedi') }
+  const url = URL.createObjectURL(await res.blob())
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
 export type OpsMailTarget = 'customer' | 'dest_agent' | 'forwarder'
 export type OpsMailKind = 'status_update' | 'pre_alert' | 'pod_request'
-export type OpsMailInfo = { can_send: boolean; reason: string | null; name: string | null; to: string[]; cc: string[]; mode: 'reply' | 'new'; reply_subject: string | null; sent: { kind: string; subject: string; to_email: string | null; sent_at: string }[] }
+export type OpsMailInfo = { lang: 'tr' | 'en'; can_send: boolean; reason: string | null; name: string | null; to: string[]; cc: string[]; mode: 'reply' | 'new'; reply_subject: string | null; sent: { kind: string; subject: string; to_email: string | null; sent_at: string }[] }
 export type Analytics = {
   days: number
   funnel: { stage: string; n: number }[]
@@ -136,8 +150,13 @@ export const mailApi = {
   sendSchedule: (p: { shipment_id: string; subject: string; body: string; again: boolean }) => authed<{ sent: boolean; to: string | null }>('POST', '/api/mail/schedule-confirm/send', p),
   readBooking: (id: string) => authed<{ applied: string[] }>('POST', `/api/mail/messages/${id}/read-booking`),
   setFeeRule: (unit: string, basis: string) => authed<{ recomputed: number }>('PUT', '/api/mail/fee-rules', { unit, basis }),
+  attachments: (shipmentId: string) => authed<{ attachments: MailAttachment[]; pending_mails: number }>('GET', `/api/mail/attachments?shipment_id=${shipmentId}`),
+  setAttachmentKind: (id: string, doc_kind: string | null) => authed<{ ok: boolean }>('PUT', `/api/mail/attachments/${id}`, { doc_kind }),
+  downloadAttachment,
+  opsUpdates: (shipmentId: string) => authed<{ updates: OpsUpdateRow[] }>('GET', `/api/mail/ops-updates?shipment_id=${shipmentId}`),
+  readOps: (id: string) => authed<{ applied: string[] }>('POST', `/api/mail/messages/${id}/read-ops`),
   opsMail: (shipmentId: string, target: OpsMailTarget) => authed<OpsMailInfo>('GET', `/api/mail/ops-mail?shipment_id=${shipmentId}&target=${target}`),
-  sendOpsMail: (p: { shipment_id: string; target: OpsMailTarget; kind: OpsMailKind; subject: string; body: string; reply_all?: boolean; again?: boolean }) => authed<{ sent: boolean; to: string }>('POST', '/api/mail/ops-mail/send', p),
+  sendOpsMail: (p: { shipment_id: string; target: OpsMailTarget; kind: OpsMailKind; subject: string; body: string; reply_all?: boolean; again?: boolean; attachment_ids?: string[] }) => authed<{ sent: boolean; to: string }>('POST', '/api/mail/ops-mail/send', p),
   applyConsignee: (id: string, overwrite = false) => authed<{ saved: boolean; party: string | null; consignee_block: string }>('POST', `/api/mail/messages/${id}/apply-consignee`, { overwrite }),
   readCost: (id: string) => authed<{ suggestion: CostSuggestion; usage: LlmUsage; cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-cost`),
   costCandidates: (shipmentId: string, kind: 'airfreight' | 'dob' = 'airfreight') => authed<{ candidates: CostCandidate[]; origin_country: string | null; mailbox_connected: boolean; subject: string; body: string }>('GET', `/api/mail/cost-request/candidates?shipment_id=${shipmentId}&kind=${kind}`),

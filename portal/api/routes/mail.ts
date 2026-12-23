@@ -16,6 +16,9 @@ import { DEFAULT_LLM_MODEL, buildExtractRequest, draftFromExtraction, DEFAULT_MO
 import { buildFlightInfo, buildOfferAck, buildReply, guessLang, replySubject, textToHtml, validateReply, type ReplyLang } from '../lib/logistics/mailReply.js'
 import { loadShipment } from './logistics.js'
 import { afterQuoteChange, applyOfferTransition, contextOf, shipmentOf } from './logisticsCommercial.js'
+import { syncFlow } from './logisticsOps.js'
+import { bouncedAddresses, buildOpsUpdateRequest, opsFromExtraction, type OpsUpdate } from '../lib/logistics/opsUpdate.js'
+import { DOC_KINDS, MILESTONE_LABEL } from '../lib/logistics/ops.js'
 import { renderCostRequest } from '../lib/logistics/offer.js'
 import { airportForPort, contactEmails, contactList, countryKey, personalizeGreeting } from '../lib/logistics/geo.js'
 import { renderBookingRequest, renderScheduleConfirm } from '../lib/logistics/bookingRequest.js'
@@ -859,8 +862,17 @@ async function afterSyncCosts(orgId: string): Promise<void> {
   await detectCostReplies(orgId)
   await detectOfferReplies(orgId)
   await detectBookingReplies(orgId)
+  // Yeni adımlar (göç 0024): biri başarısız olursa diğerleri ve eski akış etkilenmez.
+  const step = async (name: string, fn: () => Promise<unknown>) => { try { await fn() } catch (e) { console.warn(`[mail] ${name} adımı atlandı:`, e instanceof Error ? e.message : e) } }
+  await step('teslim hatası', () => noteBounces(orgId))
+  await step('ek indirme', () => fetchAttachments(orgId))
+  await step('durum maili eşleme', () => detectOpsUpdates(orgId))
   const l = await queryOne<{ auto_read_costs: boolean }>('SELECT auto_read_costs FROM lg_llm_settings WHERE org_id = $1', [orgId])
   if (!l?.auto_read_costs) return
+  await step('durum maili okuma', async () => {
+    const ups = await query<{ id: string }>(`SELECT id FROM lg_mail_messages WHERE org_id = $1 AND ops_update AND ops_read_at IS NULL AND removed_at IS NULL ORDER BY received_at LIMIT 5`, [orgId])
+    for (const u of ups) await readOpsUpdate(orgId, null, u.id)
+  })
   // Rezervasyon teyitleri (tur başına en çok 5): okunur ve rezervasyon kaydına işlenir.
   const confirms = await query<{ id: string }>(
     `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND booking_reply AND booking_read_at IS NULL AND removed_at IS NULL ORDER BY received_at LIMIT 5`, [orgId])
@@ -1101,7 +1113,8 @@ async function detectBookingReplies(orgId: string): Promise<number> {
   for (const r of reqs) {
     const emails = [...new Set([...contactEmails(r.contacts), ...(r.to_email ?? '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => x.includes('@'))])]
     const mails = await query<{ id: string; from_email: string | null }>(
-      `SELECT id, from_email FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND NOT booking_reply AND offer_id IS NULL AND removed_at IS NULL AND received_at > $3`, [orgId, r.shipment_id, r.sent_at])
+      `SELECT id, from_email FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND NOT booking_reply AND offer_id IS NULL AND removed_at IS NULL AND received_at > $3
+          AND received_at < COALESCE((SELECT min(x.sent_at) FROM lg_mail_outbox x WHERE x.shipment_id = $2 AND x.kind = 'schedule_confirm'), 'infinity')`, [orgId, r.shipment_id, r.sent_at])
     for (const m of mails) {
       if (!matchQuoteSender(m.from_email, [{ quote_id: 'x', emails }])) continue
       await query('UPDATE lg_mail_messages SET booking_reply = true WHERE id = $1', [m.id])
@@ -1222,6 +1235,183 @@ router.post('/schedule-confirm/send', handle(async ({ user, req }) => {
   return { sent: true, to: d.to }
 }))
 
+// ── Teslim edilemedi bildirimleri ───────────────────────────────────────────
+/** İşe bağlı "teslim edilemedi" bildirimi gelince iş "sizi bekliyor"a alınır ve hangi adrese ulaşılamadığı yazılır. */
+async function noteBounces(orgId: string): Promise<number> {
+  const rows = await query<{ id: string; shipment_id: string; body_text: string | null; own: string | null }>(
+    `SELECT m.id, m.shipment_id, m.body_text, a.email AS own FROM lg_mail_messages m LEFT JOIN lg_mail_accounts a ON a.id = m.account_id
+      WHERE m.org_id = $1 AND m.shipment_id IS NOT NULL AND m.bounce_noted_at IS NULL AND m.removed_at IS NULL AND m.from_email ~* '^(postmaster|mailer-daemon)@' LIMIT 20`, [orgId])
+  for (const m of rows) {
+    const addrs = bouncedAddresses(m.body_text, m.own ? [m.own] : [])
+    await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = $2 WHERE id = $1 AND stage NOT IN ('kapandi','iptal')`,
+      [m.shipment_id, `Bir mail teslim edilemedi${addrs.length ? `: ${addrs.join(', ')}` : ''}. Adresi kontrol edin; yanıtlarda bu alıcıyı çıkarın (Yazışmalar)`])
+    await query('UPDATE lg_mail_messages SET bounce_noted_at = now() WHERE id = $1', [m.id])
+  }
+  return rows.length
+}
+
+// ── Mail ekleri ─────────────────────────────────────────────────────────────
+const ATTACH_MAX_BYTES = 8 * 1024 * 1024
+/** İşe bağlı maillerin eklerini indirir (tur başına en çok 5 mail). Gömülü resimler (imza logoları) alınmaz. */
+async function fetchAttachments(orgId: string): Promise<number> {
+  const mails = await query<{ id: string; provider_message_id: string }>(
+    `SELECT id, provider_message_id FROM lg_mail_messages WHERE org_id = $1 AND has_attachments AND shipment_id IS NOT NULL AND attachments_fetched_at IS NULL AND removed_at IS NULL
+      ORDER BY received_at DESC NULLS LAST LIMIT 5`, [orgId])
+  if (mails.length === 0) return 0
+  const { token } = await accessTokenFor(orgId)
+  let n = 0
+  for (const m of mails) {
+    const base = `/me/messages/${encodeURIComponent(m.provider_message_id)}/attachments`
+    const list = await graph<{ value?: { id: string; name?: string; contentType?: string; size?: number; isInline?: boolean; '@odata.type'?: string }[] }>(token, `${base}?$select=id,name,contentType,size,isInline&$top=20`)
+    for (const a of list.value ?? []) {
+      if (a.isInline || !a.id) continue
+      const size = Number(a.size ?? 0)
+      const isFile = (a['@odata.type'] ?? '#microsoft.graph.fileAttachment').endsWith('fileAttachment')
+      let content: Buffer | null = null
+      let skipped: string | null = !isFile ? 'Dosya değil (iletilmiş mail ya da bağlantı)' : size > ATTACH_MAX_BYTES ? 'Dosya 8 MB sınırını aşıyor' : null
+      if (!skipped) {
+        const full = await graph<{ contentBytes?: string }>(token, `${base}/${encodeURIComponent(a.id)}`)
+        if (full.contentBytes) content = Buffer.from(full.contentBytes, 'base64'); else skipped = 'İçerik alınamadı'
+      }
+      await query(
+        `INSERT INTO lg_mail_attachments (org_id, message_id, provider_attachment_id, name, content_type, size_bytes, content, skipped_reason) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (message_id, provider_attachment_id) DO NOTHING`,
+        [orgId, m.id, a.id, (a.name ?? 'adsız').slice(0, 200), (a.contentType ?? '').slice(0, 120) || null, content ? content.length : size, content, skipped])
+      n += 1
+    }
+    await query('UPDATE lg_mail_messages SET attachments_fetched_at = now() WHERE id = $1', [m.id])
+  }
+  return n
+}
+
+router.get('/attachments', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  await shipmentOf(user.orgId, sid)
+  const rows = await query<Row>(
+    `SELECT a.id, a.name, a.content_type, a.size_bytes, a.doc_kind, a.skipped_reason, a.content IS NOT NULL AS available, m.subject, m.from_name, m.from_email, m.received_at
+       FROM lg_mail_attachments a JOIN lg_mail_messages m ON m.id = a.message_id WHERE a.org_id = $1 AND m.shipment_id = $2 ORDER BY m.received_at DESC NULLS LAST, a.name LIMIT 200`, [user.orgId, sid])
+  const pending = await queryOne<{ n: number }>(
+    `SELECT count(*)::int AS n FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND has_attachments AND attachments_fetched_at IS NULL AND removed_at IS NULL`, [user.orgId, sid])
+  return { attachments: rows, pending_mails: pending?.n ?? 0 }
+}))
+
+router.get('/attachments/:id/download', handle(async ({ user, req, res }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  const a = await queryOne<{ name: string; content_type: string | null; content: Buffer | null }>('SELECT name, content_type, content FROM lg_mail_attachments WHERE id = $1 AND org_id = $2', [req.params.id, user.orgId])
+  if (!a) throw new HttpError(404, 'Dosya bulunamadı')
+  if (!a.content) throw new HttpError(409, 'Bu dosyanın içeriği saklanmadı; özgün mailden açın')
+  // Tarayıcıda çalıştırılmasın diye her zaman indirme olarak ve genel türle sunulur.
+  res.setHeader('Content-Type', 'application/octet-stream')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(a.name)}`)
+  res.send(a.content)
+}))
+
+router.put('/attachments/:id', handle(async ({ user, req }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  const kind = (req.body as Row | undefined)?.doc_kind
+  if (kind !== null && !(typeof kind === 'string' && (DOC_KINDS as readonly string[]).includes(kind))) throw new HttpError(400, 'Belge türü geçersiz')
+  const a = await queryOne<{ name: string; shipment_id: string | null }>(
+    `UPDATE lg_mail_attachments a SET doc_kind = $3 FROM lg_mail_messages m WHERE a.id = $1 AND a.org_id = $2 AND m.id = a.message_id RETURNING a.name, m.shipment_id`, [req.params.id, user.orgId, kind])
+  if (!a) throw new HttpError(404, 'Dosya bulunamadı')
+  // Tür işaretlenince Belgeler listesindeki satır "Alındı" olur ve dosya adı referans yazılır.
+  if (kind && a.shipment_id) await query(
+    `INSERT INTO lg_documents (shipment_id, kind, status, reference, updated_by) VALUES ($1, $2, 'received', $3, $4)
+     ON CONFLICT (shipment_id, kind) DO UPDATE SET status = CASE WHEN lg_documents.status = 'sent' THEN 'sent' ELSE 'received' END, reference = EXCLUDED.reference, updated_by = EXCLUDED.updated_by`,
+    [a.shipment_id, kind, a.name.slice(0, 200), user.userId])
+  return { ok: true }
+}))
+
+// ── Forwarder / varış acentasından gelen durum mailleri ─────────────────────
+const OPS_MAIL_STAGES = ['rezervasyon', 'toplama', 'ambar_gumruk', 'yolda', 'varis_gumruk', 'teslim', 'pod']
+/** Program onayından sonra forwarder'dan, ya da operasyon aşamasında varış acentasından gelen mailleri "durum maili" olarak işaretler (yapay zekâsız). */
+async function detectOpsUpdates(orgId: string): Promise<number> {
+  const ships = await query<{ id: string; fwd: unknown; agent: unknown; since: Date | null }>(
+    `SELECT s.id, f.contacts AS fwd, a.contacts AS agent, (SELECT min(x.sent_at) FROM lg_mail_outbox x WHERE x.shipment_id = s.id AND x.kind = 'schedule_confirm') AS since
+       FROM lg_shipments s JOIN lg_bookings b ON b.shipment_id = s.id LEFT JOIN lg_parties f ON f.id = b.forwarder_party_id
+       LEFT JOIN lg_parties a ON a.id = COALESCE(b.dest_agent_party_id, (SELECT q.party_id FROM lg_cost_quotes q WHERE q.shipment_id = s.id AND q.kind IN ('dob','customs') AND q.selected ORDER BY q.updated_at DESC LIMIT 1))
+      WHERE s.org_id = $1 AND s.stage = ANY($2::text[])`, [orgId, OPS_MAIL_STAGES])
+  let n = 0
+  for (const s of ships) {
+    if (!s.since) continue
+    const emails = [...new Set([...contactEmails(s.fwd), ...contactEmails(s.agent)])]
+    if (emails.length === 0) continue
+    const mails = await query<{ id: string; from_email: string | null }>(
+      `SELECT id, from_email FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND NOT ops_update AND NOT booking_reply AND offer_id IS NULL AND removed_at IS NULL AND received_at > $3
+          AND (quote_id IS NULL OR cost_read_at IS NULL)`, [orgId, s.id, s.since])
+    for (const m of mails) {
+      if (!matchQuoteSender(m.from_email, [{ quote_id: 'x', emails }])) continue
+      await query('UPDATE lg_mail_messages SET ops_update = true WHERE id = $1', [m.id])
+      await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Forwarder / acentadan durum maili geldi; Operasyon sekmesinden inceleyin' WHERE id = $1`, [s.id])
+      n += 1
+    }
+  }
+  return n
+}
+
+/**
+ * Durum mailini OpenAI'ye okutur; mailde "oldu" denen adımları (henüz yoksa) zaman çizelgesine, tartı ve AWB numarasını boş alanlara işler.
+ * Her adım "Mailden okundu" notuyla girer ve Operasyon'dan silinebilir. Müşteriye bildirim kendiliğinden gitmez.
+ */
+async function readOpsUpdate(orgId: string, userId: string | null, messageId: string): Promise<{ update: OpsUpdate; applied: string[]; cost_usd: number | null }> {
+  const m = await queryOne<{ id: string; subject: string | null; from_email: string | null; body_text: string | null; shipment_id: string | null; ops_update: boolean; received_at: Date | null }>(
+    'SELECT id, subject, from_email, body_text, shipment_id, ops_update, received_at FROM lg_mail_messages WHERE id = $1 AND org_id = $2', [messageId, orgId])
+  if (!m) throw new HttpError(404, 'Mail bulunamadı')
+  if (!m.ops_update || !m.shipment_id) throw new HttpError(409, 'Bu mail bir durum maili olarak eşleşmedi')
+  if (!m.body_text) throw new HttpError(409, 'Mailin okunabilir içeriği yok')
+  const received = m.received_at ? new Date(m.received_at) : new Date()
+  const r = await llmJson(orgId, userId, m, 'ops_update', (model, opts) => buildOpsUpdateRequest(model, { ...m, received_at: received.toISOString() }, opts))
+  const up = opsFromExtraction(r.parsed)
+  const applied: string[] = []
+  const have = new Set((await query<{ kind: string }>('SELECT kind FROM lg_milestones WHERE shipment_id = $1', [m.shipment_id])).map((x) => x.kind))
+  for (const e of up.events) {
+    if (have.has(e.kind)) continue
+    await query('INSERT INTO lg_milestones (shipment_id, kind, occurred_at, note, created_by) VALUES ($1, $2, $3::timestamptz, $4, $5)',
+      [m.shipment_id, e.kind, e.occurred_at ?? received.toISOString(), `Mailden okundu${e.note ? `: ${e.note}` : ''}`.slice(0, 300), userId])
+    applied.push(e.kind)
+  }
+  // Tartı ve AWB numaraları yalnız boş alanlara yazılır.
+  const b = await queryOne<{ mawb: string | null; hawb: string | null; weighed_pieces: number | null; weighed_gross_kg: string | null; weighed_chargeable_kg: string | null }>(
+    'SELECT mawb, hawb, weighed_pieces, weighed_gross_kg, weighed_chargeable_kg FROM lg_bookings WHERE shipment_id = $1', [m.shipment_id])
+  if (b) {
+    const set: Record<string, unknown> = {}
+    if (!b.mawb && up.mawb) set.mawb = up.mawb
+    if (!b.hawb && up.hawb) set.hawb = up.hawb
+    if (b.weighed_pieces == null && up.weighed_pieces != null) set.weighed_pieces = up.weighed_pieces
+    if (b.weighed_gross_kg == null && up.weighed_gross_kg != null) set.weighed_gross_kg = up.weighed_gross_kg
+    if (b.weighed_chargeable_kg == null && up.weighed_chargeable_kg != null) set.weighed_chargeable_kg = up.weighed_chargeable_kg
+    const keys = Object.keys(set)
+    if (keys.length) {
+      await query(`UPDATE lg_bookings SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE shipment_id = $1`, [m.shipment_id, ...keys.map((k) => set[k])])
+      applied.push(...keys)
+    }
+  }
+  if (applied.some((k) => have.has(k) === false && (MILESTONE_LABEL as Record<string, string>)[k])) await syncFlow(m.shipment_id)
+  await query('UPDATE lg_mail_messages SET ops_read = $2::jsonb, ops_read_at = now(), ops_applied = $3, extracted_at = now(), extracted_by = $4 WHERE id = $1', [m.id, JSON.stringify(up), applied, userId])
+  const steps = applied.map((k) => (MILESTONE_LABEL as Record<string, string>)[k]).filter(Boolean)
+  const next = up.question ? `Forwarder / acenta soruyor: ${up.question}`
+    : steps.length ? `Mailden işlendi: ${steps.join(', ')}. Müşteriye durum bildirimi gönderin (Operasyon)`
+    : `Durum maili okundu${up.summary ? `: ${up.summary}` : ''}`
+  await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = $2 WHERE id = $1 AND stage NOT IN ('kapandi','iptal')`, [m.shipment_id, next.slice(0, 400)])
+  console.log('[mail] durum maili okundu', m.id, JSON.stringify(applied), userId ? `yapan ${userId}` : 'otomatik')
+  return { update: up, applied, cost_usd: r.cost_usd }
+}
+
+router.post('/messages/:id/read-ops', handle(async ({ user, req }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  return readOpsUpdate(user.orgId, user.userId, req.params.id)
+}))
+
+router.get('/ops-updates', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
+  await shipmentOf(user.orgId, sid)
+  return { updates: await query<Row>(
+    `SELECT id AS message_id, from_name, from_email, subject, received_at, body_preview AS preview, ops_read_at IS NOT NULL AS read, ops_read AS update, ops_applied AS applied, has_attachments
+       FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND ops_update AND removed_at IS NULL ORDER BY received_at DESC NULLS LAST LIMIT 30`, [user.orgId, sid]) }
+}))
+
 // ── Operasyon mailleri: durum bildirimi, toplama bildirimi, pre-alert, POD talebi ─────────────────────────────
 // Metin ortak şablondan arayüzde üretilir, kullanıcı görür/düzeltir; alıcıyı HER ZAMAN sunucu belirler (istemciden adres alınmaz).
 // Müşteriye gidenler talep zincirine yanıt olarak; acentaya/forwarder'a gidenler varsa onların son mailine yanıt, yoksa yeni mail olarak gider.
@@ -1241,7 +1431,7 @@ async function opsRoute(orgId: string, shipmentId: string, target: OpsTarget) {
       `SELECT ${REPLY_COLS} FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL
           AND COALESCE(from_email, '') !~* '^(postmaster|mailer-daemon)@' ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [orgId, s.id])
     const reason = !connected ? 'Posta kutusu bağlı değil' : !m?.from_email ? 'Bu işe bağlı bir müşteri maili yok; bildirim yanıt olarak gönderilemiyor' : null
-    return { s, mail: m ?? null, party: null as { id: string; name: string; contacts: unknown } | null, name: m?.from_name ?? null, to: m?.from_email ? [m.from_email] : [], cc: m?.cc_emails ?? [], mode: 'reply' as 'reply' | 'new', reason }
+    return { s, mail: m ?? null, party: null as { id: string; name: string; contacts: unknown } | null, name: m?.from_name ?? null, to: m?.from_email ? [m.from_email] : [], cc: m?.cc_emails ?? [], mode: 'reply' as 'reply' | 'new', reason, lang: guessLang(`${m?.subject ?? ''} ${m?.body_preview ?? ''}`) }
   }
   const party = await queryOne<{ id: string; name: string; contacts: unknown }>(
     target === 'dest_agent'
@@ -1265,7 +1455,7 @@ router.get('/ops-mail', handle(async ({ user, req }) => {
   if (!UUID_RE.test(sid) || !target) throw new HttpError(400, 'Girdi geçersiz')
   const r = await opsRoute(user.orgId, sid, target)
   const sent = await query<Row>(`SELECT kind, subject, to_email, sent_at FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND kind = ANY($3::text[]) ORDER BY sent_at DESC LIMIT 30`, [user.orgId, sid, [...OPS_KINDS]])
-  return { can_send: !r.reason, reason: r.reason, name: r.name, to: r.to, cc: r.cc, mode: r.mode, reply_subject: r.mail ? replySubject(r.mail.subject, r.s.reference as string) : null, sent }
+  return { can_send: !r.reason, reason: r.reason, name: r.name, to: r.to, cc: r.cc, mode: r.mode, lang: 'lang' in r ? r.lang : 'en', reply_subject: r.mail ? replySubject(r.mail.subject, r.s.reference as string) : null, sent }
 }))
 
 router.post('/ops-mail/send', handle(async ({ user, req }) => {
@@ -1281,19 +1471,26 @@ router.post('/ops-mail/send', handle(async ({ user, req }) => {
   // Aynı bildirim ikinci kez gitmesin: aynı tür + aynı konu daha önce gönderildiyse sorulur.
   const dup = await queryOne(`SELECT 1 AS x FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND kind = $3 AND subject = $4 LIMIT 1`, [user.orgId, sid, kind, v.subject])
   if (dup && b.again !== true) throw new HttpError(409, 'Bu bildirim daha önce gönderildi; yeniden göndermek için onaylayın', ['again'])
+  // Ekler: yalnız bu işin maillerinden indirilmiş dosyalar; toplam 3 MB (Microsoft'un tek istekte kabul ettiği sınır).
+  const attIds = Array.isArray(b.attachment_ids) ? [...new Set(b.attachment_ids.filter((x): x is string => typeof x === 'string' && UUID_RE.test(x)))].slice(0, 8) : []
+  const files = attIds.length ? await query<{ id: string; name: string; content_type: string | null; content: Buffer | null }>(
+    `SELECT a.id, a.name, a.content_type, a.content FROM lg_mail_attachments a JOIN lg_mail_messages m ON m.id = a.message_id WHERE a.org_id = $1 AND m.shipment_id = $2 AND a.id = ANY($3::uuid[])`, [user.orgId, sid, attIds]) : []
+  if (files.length !== attIds.length || files.some((f) => !f.content)) throw new HttpError(400, 'Seçilen dosyalardan biri bulunamadı ya da içeriği saklanmamış')
+  if (files.reduce((s, f) => s + f.content!.length, 0) > 3 * 1024 * 1024) throw new HttpError(400, 'Eklerin toplamı 3 MB sınırını aşıyor', ['Daha az dosya seçin ya da büyük dosyayı kendi postanızdan gönderin'])
+  const attachments = files.map((f) => ({ '@odata.type': '#microsoft.graph.fileAttachment', name: f.name, contentType: f.content_type ?? 'application/octet-stream', contentBytes: f.content!.toString('base64') }))
   const { token, account } = await accessTokenFor(user.orgId)
   let to = r.to.join(', ')
   let body = v.body
   if (r.mail) {
     const quoted = r.mail.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader(r.mail)}</div>${textToHtml(r.mail.body_text.slice(0, 20_000))}` : ''
     const replyAll = target === 'customer' && b.reply_all === true && r.cc.length > 0
-    await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(r.mail.provider_message_id)}/${replyAll ? 'replyAll' : 'reply'}`, { message: { subject: v.subject, body: { contentType: 'html', content: `${textToHtml(body)}${quoted}` } } })
+    await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(r.mail.provider_message_id)}/${replyAll ? 'replyAll' : 'reply'}`, { message: { subject: v.subject, body: { contentType: 'html', content: `${textToHtml(body)}${quoted}` }, ...(attachments.length ? { attachments } : {}) } })
     if (replyAll) to = [...r.to, ...r.cc].join(', ')
   } else {
     body = personalizeGreeting(v.body, contactList(r.party!.contacts))
-    await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(body) }, toRecipients: r.to.map((address) => ({ emailAddress: { address } })) } })
+    await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(body) }, toRecipients: r.to.map((address) => ({ emailAddress: { address } })), ...(attachments.length ? { attachments } : {}) } })
   }
-  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: sid, replyToId: r.mail?.id ?? null, partyId: r.party?.id ?? null, kind, to, subject: v.subject, body, userId: user.userId })
+  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: sid, replyToId: r.mail?.id ?? null, partyId: r.party?.id ?? null, kind, to, subject: v.subject, body, userId: user.userId, attachment: files.length ? files.map((f) => f.name).join(', ').slice(0, 300) : null })
   console.log('[mail] operasyon maili gönderildi', r.s.reference, kind, target, 'yapan', user.userId)
   return { sent: true, to }
 }))

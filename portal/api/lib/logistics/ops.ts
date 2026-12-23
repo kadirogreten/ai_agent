@@ -219,10 +219,36 @@ const STATUS_TEXT: Partial<Record<MilestoneKind, (c: MsgContext) => string>> = {
 }
 export const hasStatusText = (k: MilestoneKind) => k in STATUS_TEXT
 
-/** Müşteriye durum bildirimi (Türkçe). Dosya eki yoktur; POD bildiriminde belgeyi siz eklersiniz. */
-export function renderStatusUpdate(kind: MilestoneKind, c: MsgContext, occurredAt: string | null, note: string | null): { subject: string; body: string } | null {
-  const f = STATUS_TEXT[kind]
+const fmtWhenEn = (iso: string | null) => (iso ? `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Istanbul', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso))} (Istanbul time)` : null)
+const cargoEn = (c: MsgContext) => [c.pieces != null ? `${c.pieces} pcs` : null, c.weight_kg != null ? `${c.weight_kg} kg` : null].filter(Boolean).join(', ')
+const bare = (v: string | null) => (v ?? '').replace(/^\s*M[\/.]?[VT]\.?\s+/i, '')
+const STATUS_TEXT_EN: Partial<Record<MilestoneKind, (c: MsgContext) => string>> = {
+  booked: (c) => `Your booking has been made.${c.flight ? ` Flight: ${c.flight}${c.flight_date ? ` / ${dmy(c.flight_date)}` : ''}.` : ''}${c.mawb ? ` MAWB: ${c.mawb}.` : ''}`,
+  picked_up: (c) => `Your cargo has been picked up${cargoEn(c) ? ` (${cargoEn(c)})` : ''}. We will share the weighing result once it is received at the warehouse.`,
+  warehouse_in: (c) => `Your cargo has been received at the warehouse${cargoEn(c) ? `; weighing result ${cargoEn(c)}` : ''}.`,
+  export_cleared: () => 'Export customs clearance has been completed.',
+  departed: (c) => `Your cargo has departed${c.flight ? ` on flight ${c.flight}` : ''}.${c.mawb ? ` MAWB: ${c.mawb}.` : ''}`,
+  arrived: (c) => `Your cargo has arrived at ${c.dest_airport ?? 'the destination'} airport.`,
+  import_cleared: () => 'Destination customs clearance has been completed; delivery on board is being arranged.',
+  out_for_delivery: (c) => `Your cargo is on its way${c.dest_port ? ` to ${c.dest_port} port` : ''} for delivery.`,
+  delivered: (c) => `Your cargo has been delivered${c.vessel_name ? ` on board MV ${bare(c.vessel_name)}` : ''}. We will send the stamped proof of delivery (POD) separately.`,
+  pod_received: () => 'Please find the stamped proof of delivery (POD) attached.',
+}
+const MILESTONE_LABEL_EN: Partial<Record<MilestoneKind, string>> = {
+  booked: 'Booking confirmed', picked_up: 'Picked up', warehouse_in: 'Received at warehouse', export_cleared: 'Export cleared', departed: 'Departed', arrived: 'Arrived',
+  import_cleared: 'Import cleared', out_for_delivery: 'Out for delivery', delivered: 'Delivered', pod_received: 'POD',
+}
+export type MsgLang = 'tr' | 'en'
+
+/** Müşteriye durum bildirimi (Türkçe ya da İngilizce). POD bildiriminde belge ek olarak seçilir. */
+export function renderStatusUpdate(kind: MilestoneKind, c: MsgContext, occurredAt: string | null, note: string | null, lang: MsgLang = 'tr'): { subject: string; body: string } | null {
+  const f = (lang === 'en' ? STATUS_TEXT_EN : STATUS_TEXT)[kind]
   if (!f) return null
+  if (lang === 'en') return {
+    subject: subject(c, MILESTONE_LABEL_EN[kind] ?? MILESTONE_LABEL[kind]),
+    body: ['Dear Sir/Madam,', '', `Please find below an update on shipment ${c.reference}${c.customer_ref ? ` (your ref: ${c.customer_ref})` : ''}:`, '',
+      f(c), ...(occurredAt ? [`Date: ${fmtWhenEn(occurredAt)}`] : []), ...(note ? [`Note: ${note}`] : []), '', 'Best regards,'].join('\n'),
+  }
   return {
     subject: subject(c, MILESTONE_LABEL[kind]),
     body: ['Merhaba,', '', `${c.reference}${c.customer_ref ? ` (referansınız: ${c.customer_ref})` : ''} numaralı sevkiyatınız hakkında bilgi:`, '',
@@ -230,7 +256,14 @@ export function renderStatusUpdate(kind: MilestoneKind, c: MsgContext, occurredA
   }
 }
 
-export function renderPickupNotice(c: MsgContext, p: { company: string | null; city: string | null; pickup_at: string | null; vehicle_plate: string | null; driver_name: string | null; driver_phone: string | null }): { subject: string; body: string } {
+export function renderPickupNotice(c: MsgContext, p: { company: string | null; city: string | null; pickup_at: string | null; vehicle_plate: string | null; driver_name: string | null; driver_phone: string | null }, lang: MsgLang = 'tr'): { subject: string; body: string } {
+  if (lang === 'en') return {
+    subject: subject(c, 'Pickup details'),
+    body: ['Dear Sir/Madam,', '', `Please find below the vehicle details for the pickup of shipment ${c.reference}:`, '',
+      `Pickup location: ${[p.company, p.city].filter(Boolean).join(', ') || '—'}`, `Date / time: ${fmtWhenEn(p.pickup_at) ?? '—'}`,
+      `Vehicle plate: ${p.vehicle_plate ?? '—'}`, `Driver: ${p.driver_name ?? '—'}${p.driver_phone ? ` · ${p.driver_phone}` : ''}`, '',
+      'Kindly have the cargo and documents ready.', '', 'Best regards,'].join('\n'),
+  }
   return {
     subject: subject(c, 'Toplama bilgisi'),
     body: ['Merhaba,', '', `${c.reference} numaralı sevkiyatınızın toplaması için araç bilgisi aşağıdadır:`, '',

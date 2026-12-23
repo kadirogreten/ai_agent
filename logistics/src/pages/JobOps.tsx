@@ -12,6 +12,7 @@ import type { OpsData, ShipmentDetail } from '@/lib/types'
 import { Button, Card, EmptyState, ErrorState, Loading, SectionTitle } from '@/design/ui'
 import BookingConfirmCard from './BookingConfirmCard'
 import OpsMailBox from './OpsMailBox'
+import OpsUpdatesCard from './OpsUpdatesCard'
 
 const fmtWhen = (iso: string | null | undefined) => (iso ? new Intl.DateTimeFormat('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '—')
 /** datetime-local alanı için yerel saat metni (YYYY-AA-GGTSS:DD). */
@@ -163,7 +164,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
   const [mNote, setMNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
-  const [lastMsg, setLastMsg] = useState<{ subject: string; body: string } | null>(null)
+  const [notify, setNotify] = useState<{ kind: MilestoneKind; at: string | null; note: string | null } | null>(null)
   const [tpl, setTpl] = useState<'prealert' | 'pod' | string | null>(null)
 
   const ops = o.data
@@ -180,8 +181,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
     }
   }, [ops, s])
 
-  // Sistem dosya ekleyemediği için pre-alert "ektedir" demez.
-  const preAlertMsg = useMemo(() => { if (!ctx) return { subject: '', body: '' }; const m = renderPreAlert(ctx); return { subject: m.subject, body: m.body.replace('AWB and commercial documents are attached.', 'AWB and commercial documents will follow in a separate e-mail.') } }, [ctx])
+  const preAlertMsg = useMemo(() => { if (!ctx) return { subject: '', body: '' }; const m = renderPreAlert(ctx); return { subject: m.subject, body: m.body } }, [ctx])
   if (o.status === 'loading' && !ops) return <Loading />
   if (!ops || !ctx) return <ErrorState message={o.error?.message ?? 'Operasyon bilgisi yüklenemedi'} onRetry={o.reload} />
   if (!ops.can_operate) {
@@ -200,14 +200,14 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
     try {
       const at = fromLocal(mAt)
       await api.addMilestone(s.id, { kind: mk, occurred_at: at, note: mNote })
-      setLastMsg(hasStatusText(mk) ? renderStatusUpdate(mk, ctx!, at || null, mNote.trim() || null) : null)
+      setNotify(hasStatusText(mk) ? { kind: mk, at: at || null, note: mNote.trim() || null } : null)
       setAdding(false); changed()
     } catch (e) { setError(e instanceof ApiError ? e : new ApiError(0, 'Kaydedilemedi')) } finally { setBusy(false) }
   }
   async function removeMilestone(id: string, label: string) {
     if (!window.confirm(`"${label}" kaydı silinsin mi? İşin aşaması kalan kayıtlara göre yeniden belirlenir.`)) return
     setBusy(true); setError(null)
-    try { await api.deleteMilestone(id); setLastMsg(null); changed() } catch (e) { setError(e instanceof ApiError ? e : new ApiError(0, 'Silinemedi')) } finally { setBusy(false) }
+    try { await api.deleteMilestone(id); setNotify(null); changed() } catch (e) { setError(e instanceof ApiError ? e : new ApiError(0, 'Silinemedi')) } finally { setBusy(false) }
   }
   async function assign(userId: string) {
     try { await api.setAssignee(s.id, userId || null); changed() } catch (e) { setError(e instanceof ApiError ? e : new ApiError(0, 'Sorumlu değiştirilemedi')) }
@@ -219,6 +219,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
     <div className="flex flex-wrap items-start gap-6">
       <div className="flex min-w-0 flex-[999_1_520px] flex-col gap-5">
         <BookingConfirmCard shipmentId={s.id} onChanged={changed} />
+        <OpsUpdatesCard shipmentId={s.id} onChanged={changed} />
         {!ops.accepted_offer && (
           <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warn-line bg-warn-bg p-3.5 text-sm">
             <AlertTriangle size={18} aria-hidden className="mt-0.5 flex-none text-warn" />
@@ -246,7 +247,10 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
               </form>
             )}
             {!adding && error && <ErrorState message={error.message} details={error.details} />}
-            {lastMsg && <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title="Müşteriye durum bildirimi" msg={lastMsg} />}
+            {notify && renderStatusUpdate(notify.kind, ctx, notify.at, notify.note) && (
+              <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title={`Müşteriye durum bildirimi · ${MILESTONE_LABEL[notify.kind]}`} attach={notify.kind === 'pod_received'}
+                msg={renderStatusUpdate(notify.kind, ctx, notify.at, notify.note)!} msgEn={renderStatusUpdate(notify.kind, ctx, notify.at, notify.note, 'en')} />
+            )}
             {ops.milestones.length === 0 && !adding ? <p className="m-0 text-sm text-ink-2">Henüz kayıt yok. İlk adım: rezervasyon.</p> : (
               <ol className="m-0 flex list-none flex-col p-0">
                 {ops.milestones.map((m) => (
@@ -257,8 +261,12 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
                       {m.note && <span className="whitespace-pre-wrap text-sm text-ink-2">{m.note}</span>}
                       <span className="text-[13px] text-ink-3">{fmtWhen(m.occurred_at)}{m.created_by_name ? ` · ${m.created_by_name}` : ''}</span>
                     </div>
+                    <span className="flex items-start gap-1">
+                    {hasStatusText(m.kind) && <button type="button" disabled={busy} onClick={() => setNotify({ kind: m.kind, at: m.occurred_at, note: m.note && !m.note.startsWith('Mailden okundu') ? m.note : null })}
+                      className="mt-1 cursor-pointer rounded-md border border-line bg-surface px-2 py-1 text-[12px] font-semibold text-brand disabled:opacity-40">Müşteriye bildir</button>}
                     <button type="button" aria-label={`${MILESTONE_LABEL[m.kind]} kaydını sil`} disabled={busy} onClick={() => removeMilestone(m.id, MILESTONE_LABEL[m.kind])}
                       className="flex h-10 w-10 items-center justify-center rounded-lg text-ink-3 hover:bg-neutral-bg disabled:opacity-40"><Trash2 size={16} aria-hidden /></button>
+                    </span>
                   </li>
                 ))}
               </ol>
@@ -291,7 +299,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
                         {(p.vehicle_plate || p.driver_name) && <Button variant="secondary" aria-expanded={tpl === p.id} onClick={() => setTpl(tpl === p.id ? null : p.id)}>Bildirim metni</Button>}
                       </span>
                     </div>
-                    {tpl === p.id && <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title="Müşteriye toplama bildirimi" msg={renderPickupNotice(ctx, p)} />}
+                    {tpl === p.id && <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title="Müşteriye toplama bildirimi" msg={renderPickupNotice(ctx, p)} msgEn={renderPickupNotice(ctx, p, 'en')} />}
                   </li>
                 ))}
               </ul>
@@ -306,7 +314,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
               {vessel && <Button variant="secondary" aria-expanded={tpl === 'prealert'} onClick={() => setTpl(tpl === 'prealert' ? null : 'prealert')}>Pre-alert (varış acentasına)</Button>}
               <Button variant="secondary" aria-expanded={tpl === 'pod'} onClick={() => setTpl(tpl === 'pod' ? null : 'pod')}>POD talebi</Button>
             </div>
-            {tpl === 'prealert' && <OpsMailBox shipmentId={s.id} target="dest_agent" kind="pre_alert" title="Pre-alert (varış acentasına)" msg={preAlertMsg} hint="Sistem henüz dosya ekleyemiyor; bu yüzden metin belgelerin ayrıca gönderileceğini söyler. AWB ve ticari belgeleri kendi postanızdan iletin. Eksik alanlar (…) rezervasyon girilince dolar." />}
+            {tpl === 'prealert' && <OpsMailBox shipmentId={s.id} target="dest_agent" kind="pre_alert" title="Pre-alert (varış acentasına)" msg={preAlertMsg} attach hint="AWB ve ticari belgeleri aşağıdan seçin; bu işin maillerine ek olarak gelmiş dosyalar listelenir. Eksik alanlar (…) rezervasyon girilince dolar." />}
             {tpl === 'pod' && <OpsMailBox shipmentId={s.id} target={vessel ? 'dest_agent' : 'forwarder'} kind="pod_request" title="POD talebi" msg={renderPodRequest(ctx)} />}
           </div>
         </Card>
