@@ -137,10 +137,10 @@ async function findFolder(token: string, name: string): Promise<string | null> {
 
 /**
  * Microsoft'tan dönüş. Bu istekte oturum başlığı olmaz (tarayıcı yönlendirmesi); kimliği imzalı "state" taşır.
- * Sonuç her durumda uygulamadaki E-posta sayfasına yönlendirilir; hata ayrıntısı adres çubuğuna yazılmaz.
+ * Sonuç her durumda uygulamadaki Ayarlar sayfasına yönlendirilir; hata ayrıntısı adres çubuğuna yazılmaz.
  */
 router.get('/callback', async (req: Request, res: Response) => {
-  const back = (status: string) => res.redirect(`${appBase()}/eposta?baglanti=${status}`)
+  const back = (status: string) => res.redirect(`${appBase()}/ayarlar?baglanti=${status}`)
   try {
     const st = verifyState(req.query.state, jwtSecret())
     if (!st) { back('gecersiz'); return }
@@ -663,14 +663,14 @@ router.post('/messages/:id/extract', handle(async ({ user, req }) => {
   if (!m.body_text && !m.subject) throw new HttpError(409, 'Mailin okunabilir içeriği yok')
   const l = await llmOf(user.orgId)
   const key = l ? open(l.api_key_enc, jwtSecret()) : null
-  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; E-posta sayfasından API anahtarını girin')
+  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; Ayarlar sayfasından API anahtarını girin')
 
   // Aylık bütçe: bu ayki harcama + bu çağrının olabilecek en yüksek tutarı sınırı aşacaksa OpenAI'ye hiç gidilmez.
   const budgetUsd = Number(l.monthly_budget_usd)
   const spent = (await llmSpend(user.orgId)).month_cost
   const allow = budgetAllows(spent, worstCaseCostUsd(m, pricesOf(l)), budgetUsd)
   if (allow.ok === false) throw new HttpError(409, allow.reason === 'no_price'
-    ? 'Model için birim fiyat girilmemiş; bütçe korunamayacağı için okuma yapılmadı. E-posta sayfasından fiyatı girin'
+    ? 'Model için birim fiyat girilmemiş; bütçe korunamayacağı için okuma yapılmadı. Ayarlar sayfasından fiyatı girin'
     : `Aylık yapay zekâ bütçesi doldu (${spent.toFixed(2)} $ / ${budgetUsd.toFixed(2)} $). İşi elle oluşturun ya da yönetici bütçeyi artırsın`)
 
   type Reply = { choices?: { message?: { content?: string; refusal?: string }; finish_reason?: string }[]; usage?: unknown; error?: { message?: string; code?: string; param?: string } }
@@ -793,7 +793,7 @@ async function readCost(orgId: string, userId: string | null, messageId: string)
   if (!m.body_text) throw new HttpError(409, 'Mailin okunabilir içeriği yok')
   const l = await llmOf(orgId)
   const key = l ? open(l.api_key_enc, jwtSecret()) : null
-  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; E-posta sayfasından API anahtarını girin')
+  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; Ayarlar sayfasından API anahtarını girin')
   const budgetUsd = Number(l.monthly_budget_usd)
   const spent = (await llmSpend(orgId)).month_cost
   const allow = budgetAllows(spent, worstCaseCostUsd(m, pricesOf(l)), budgetUsd)
@@ -971,7 +971,7 @@ async function llmJson(orgId: string, userId: string | null, mail: { id: string;
   build: (model: string, opts: { reasoningEffort: boolean }) => unknown): Promise<{ parsed: unknown; usage: ReturnType<typeof usageFrom>; cost_usd: number | null }> {
   const l = await llmOf(orgId)
   const key = l ? open(l.api_key_enc, jwtSecret()) : null
-  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; E-posta sayfasından API anahtarını girin')
+  if (!l || !key) throw new HttpError(409, 'OpenAI bağlantısı ayarlanmamış; Ayarlar sayfasından API anahtarını girin')
   const budgetUsd = Number(l.monthly_budget_usd)
   const spent = (await llmSpend(orgId)).month_cost
   const allow = budgetAllows(spent, worstCaseCostUsd(mail, pricesOf(l)), budgetUsd)

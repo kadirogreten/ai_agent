@@ -45,7 +45,7 @@ export default function CostRequestCard({ shipmentId, onSent, kind = 'airfreight
     <Card>
       <div className="flex flex-col gap-3.5">
         <SectionTitle>{dob ? 'Varış acentalarına DOB fiyatı sor' : "Forwarder'lara maliyet sor"}{d.origin_country ? ` · ${d.origin_country}` : ''}</SectionTitle>
-        {!d.mailbox_connected && <span role="status" className="text-sm text-warn">Posta kutusu bağlı değil; gönderim için E-posta sayfasından bağlayın.</span>}
+        {!d.mailbox_connected && <span role="status" className="text-sm text-warn">Posta kutusu bağlı değil; gönderim için Ayarlar sayfasından bağlayın.</span>}
         {error && <ErrorState message={error.message} details={error.details} />}
         {results && (
           <ul role="status" className="m-0 flex list-none flex-col gap-1 rounded-lg border border-line bg-subtle p-3 text-sm">

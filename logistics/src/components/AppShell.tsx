@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
-import { BookOpen, Box, Mail as MailIcon, CheckCircle2, UserCog, Users as UsersIcon, Globe, Home, List, LogOut, Menu, Plus, Route as RouteIcon, X, BarChart3 } from 'lucide-react'
+import { BookOpen, Box, Mail as MailIcon, CheckCircle2, UserCog, Users as UsersIcon, Globe, Home, List, LogOut, Menu, Plus, Route as RouteIcon, X, BarChart3, Settings as SettingsIcon } from 'lucide-react'
 import { logout } from '@/lib/api'
 import type { SessionUser } from '@/lib/session'
 import { LinkButton } from '@/design/ui'
@@ -55,6 +55,7 @@ export default function AppShell({ user }: { user: SessionUser }) {
           </div>
         </nav>
         <div className="mt-auto flex flex-col gap-0.5 border-t border-line pt-2.5">
+          <NavItem item={{ to: '/ayarlar', label: 'Ayarlar', icon: <SettingsIcon size={17} aria-hidden /> }} onNavigate={close} />
           <NavItem item={{ to: '/baslangic', label: 'Başlangıç rehberi', icon: <BookOpen size={17} aria-hidden /> }} onNavigate={close} />
           {user.role === 'admin' && <NavItem item={{ to: '/kullanicilar', label: 'Kullanıcılar', icon: <UsersIcon size={17} aria-hidden /> }} onNavigate={close} />}
           <NavItem item={{ to: '/hesap', label: 'Hesabım', icon: <UserCog size={17} aria-hidden /> }} onNavigate={close} />

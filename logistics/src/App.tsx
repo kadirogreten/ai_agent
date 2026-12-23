@@ -4,6 +4,7 @@ import { useSession } from '@/lib/session'
 import Login from '@/pages/Login'
 import Dashboard from '@/pages/Dashboard'
 import Analytics from '@/pages/Analytics'
+import Settings from '@/pages/Settings'
 import Jobs from '@/pages/Jobs'
 import NewJobForm from '@/pages/NewJobForm'
 import JobDetail from '@/pages/JobDetail'
@@ -30,6 +31,7 @@ export default function App() {
         <Route path="isler/:id" element={<JobDetail />} />
         <Route path="isler/:id/duzenle" element={<EditJob />} />
         <Route path="eposta" element={<Mail />} />
+        <Route path="ayarlar" element={<Settings />} />
         <Route path="hesap" element={<Account />} />
         {session.user.role === 'admin' && <Route path="kullanicilar" element={<Users />} />}
         <Route path="baslangic" element={<Tutorial />} />

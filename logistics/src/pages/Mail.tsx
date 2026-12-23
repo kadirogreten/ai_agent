@@ -7,7 +7,7 @@ import { Button, Card, EmptyState, ErrorState, Loading, PageHeader, SectionTitle
 
 const fmtWhen = (iso: string | null) => (iso ? new Intl.DateTimeFormat('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '—')
 
-const RETURN: Record<string, { ok: boolean; text: string }> = {
+export const RETURN: Record<string, { ok: boolean; text: string }> = {
   tamam: { ok: true, text: 'Posta kutusu bağlandı. Klasördeki mailler birkaç dakika içinde kendiliğinden okunur; beklemek istemezseniz "Şimdi eşitle"ye basın.' },
   'klasor-yok': { ok: false, text: 'Kutu bağlandı ama klasör bulunamadı. Klasör adını Outlook\'taki adıyla birebir aynı yazın ve kaydedin.' },
   reddedildi: { ok: false, text: 'Microsoft ekranında izin verilmedi; bağlantı kurulmadı.' },
@@ -15,7 +15,7 @@ const RETURN: Record<string, { ok: boolean; text: string }> = {
   hata: { ok: false, text: 'Bağlantı kurulamadı. Uygulama kimliğini, gizli anahtarı ve Azure\'daki yönlendirme adresini kontrol edin; ayrıntı sunucu günlüğünde.' },
 }
 
-function SettingsCard({ s, onChanged }: { s: MailSettings; onChanged: () => void }) {
+export function SettingsCard({ s, onChanged }: { s: MailSettings; onChanged: () => void }) {
   const [clientId, setClientId] = useState(s.client_id ?? '')
   const [secret, setSecret] = useState('')
   const [folder, setFolder] = useState(s.folder_name ?? 'Lojistik deneme')
@@ -139,7 +139,7 @@ function LlmUsageList() {
   )
 }
 
-function LlmCard({ s, onChanged }: { s: LlmSettings; onChanged: () => void }) {
+export function LlmCard({ s, onChanged }: { s: LlmSettings; onChanged: () => void }) {
   const [key, setKey] = useState('')
   const [model, setModel] = useState(s.model)
   const ps = (n: number | null) => (n == null ? '' : String(n))
@@ -377,20 +377,23 @@ export function MailItem({ m, jobs, onChanged, showJob = true, canExtract = fals
 }
 
 export default function Mail() {
-  const [sp, setSp] = useSearchParams()
-  const ret = sp.get('baglanti')
   const settings = useAsync(() => mailApi.settings(), [])
   const [scope, setScope] = useState<'unmatched' | 'all' | 'removed'>('unmatched')
   const list = useAsync(() => mailApi.messages(scope), [scope])
   const jobs = useAsync(() => api.shipments('open'), [])
   const llm = useAsync(() => mailApi.llm(), [])
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
-  // Microsoft'tan dönüş sonucu bir kez gösterilir ve adres çubuğundan temizlenir.
-  useEffect(() => { if (ret) { setBanner(RETURN[ret] ?? RETURN.hata); setSp({}, { replace: true }) } }, [ret, setSp])
+  const [syncing, setSyncing] = useState(false)
+  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const rows = list.data?.messages ?? []
   const jobOptions = (jobs.data?.shipments ?? []).map((s) => ({ id: s.id, label: `${s.reference}${s.vessel_name ? ` · ${s.vessel_name}` : ''}` }))
   const reload = () => { settings.reload(); list.reload() }
+  async function syncNow() {
+    setSyncing(true); setSyncMsg(null)
+    try { const r = await mailApi.sync(); setSyncMsg({ ok: true, text: `${r.read} mail okundu; ${r.added} yeni, ${r.matched} tanesi işe bağlandı, ${r.unmatched} tanesi eşleşmedi.` }); reload() }
+    catch (e) { setSyncMsg({ ok: false, text: e instanceof ApiError ? e.message : 'Eşitlenemedi' }) } finally { setSyncing(false) }
+  }
+  const st = settings.data
   // Sunucu kutuyu kendiliğinden eşitler; sayfa açıkken liste dakikada bir yenilenir (sekme arka plandayken değil).
   useEffect(() => {
     const t = window.setInterval(() => { if (document.visibilityState === 'visible') { list.reload(); settings.reload() } }, 60_000)
@@ -401,16 +404,20 @@ export default function Mail() {
   return (
     <>
       <PageHeader title="E-posta" desc="Bağlı posta kutusundaki seçili klasörden okunan mailler. PML numarası veya yanıt zinciriyle işe kendiliğinden bağlanır; emin olunmayan mail size sorulur." />
-      {banner && (
-        <p role="status" className={`m-0 flex items-start gap-2 rounded-xl border px-4 py-3 text-sm ${banner.ok ? 'border-ok bg-ok-bg text-ok' : 'border-bad bg-bad-bg text-bad'}`}>
-          {banner.ok && <CheckCircle2 size={18} aria-hidden className="mt-0.5 flex-none" />}{banner.text}
-        </p>
+      {st && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm">
+          {st.connected ? (
+            <span className="min-w-0 text-ink-2"><strong className="font-semibold text-ink">{st.email ?? 'Posta kutusu'}</strong> · klasör: {st.folder_name ?? '—'} · son eşitleme: {st.last_sync_at ? new Date(st.last_sync_at).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : 'henüz yok'}
+              {st.last_error ? <span className="block text-warn">Son eşitleme hatası: {st.last_error}</span> : null}{!st.folder_found ? <span className="block text-warn">Klasör bulunamadı; Ayarlar'dan klasör adını kontrol edin.</span> : null}</span>
+          ) : <span className="text-warn">Posta kutusu bağlı değil; mail okunmuyor ve gönderilemiyor.</span>}
+          <span className="flex flex-wrap gap-2">
+            {st.connected && <Button variant="secondary" onClick={syncNow} disabled={syncing}>{syncing ? 'Eşitleniyor…' : 'Şimdi eşitle'}</Button>}
+            <Link to="/ayarlar" className="inline-flex min-h-[38px] items-center rounded-[9px] border border-line bg-surface px-3.5 text-sm font-semibold text-ink">{st.connected ? 'Ayarlar' : 'Ayarlar\'dan bağlayın'}</Link>
+          </span>
+        </div>
       )}
-      {settings.status === 'loading' && !settings.data ? <Loading />
-        : !settings.data ? <ErrorState message={settings.error?.message ?? 'Ayarlar yüklenemedi'} onRetry={settings.reload} />
-        : <SettingsCard key={`${settings.data.configured}-${settings.data.connected}-${settings.data.client_id}-${settings.data.auto_sync_minutes}-${settings.data.removed_retention_days}`} s={settings.data} onChanged={reload} />}
-
-      {llm.data && <LlmCard key={`${llm.data.configured}-${llm.data.model}-${llm.data.prices.in}-${llm.data.prices.out}-${llm.data.spend.calls}-${llm.data.monthly_budget_usd}-${llm.data.auto_read_costs}`} s={llm.data} onChanged={llm.reload} />}
+      {settings.status === 'error' && !st && <ErrorState message={settings.error?.message ?? 'Posta kutusu durumu alınamadı'} onRetry={settings.reload} />}
+      {syncMsg && <p role="status" className={`m-0 text-sm ${syncMsg.ok ? 'text-ok' : 'text-bad'}`}>{syncMsg.text}</p>}
 
       <div role="group" aria-label="Mail filtresi" className="inline-flex self-start rounded-[9px] bg-neutral-bg p-[3px]">
         {([['unmatched', 'Eşleşmeyenler'], ['all', 'Tümü'], ['removed', 'Silinenler']] as const).map(([k, label]) => (

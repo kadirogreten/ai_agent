@@ -159,7 +159,7 @@ export default function Analytics() {
                   {a.llm.budget != null && a.llm.budget > 0 && (
                     <span aria-hidden className="h-2.5 rounded-full bg-neutral-bg"><span className={`block h-2.5 rounded-full ${a.llm.month_cost / a.llm.budget >= 0.8 ? 'bg-warn' : 'bg-brand'}`} style={{ width: `${Math.min(100, (a.llm.month_cost / a.llm.budget) * 100)}%` }} /></span>
                   )}
-                  <span className="text-[13px] text-ink-2">{a.llm.month_calls} okuma{a.llm.month_calls > 0 ? ` · okuma başına ${(a.llm.month_cost / a.llm.month_calls).toLocaleString('tr-TR', { maximumFractionDigits: 3 })} $` : ''}. Ayrıntı E-posta sayfasında.</span>
+                  <span className="text-[13px] text-ink-2">{a.llm.month_calls} okuma{a.llm.month_calls > 0 ? ` · okuma başına ${(a.llm.month_cost / a.llm.month_calls).toLocaleString('tr-TR', { maximumFractionDigits: 3 })} $` : ''}. Ayrıntı Ayarlar sayfasında.</span>
                 </>
               )}
             </div>
