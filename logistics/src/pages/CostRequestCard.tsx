@@ -8,8 +8,10 @@ import { Button, Card, ErrorState, SectionTitle } from '@/design/ui'
  * Kalkış ülkesindeki forwarder'lara tek seferde maliyet sorgusu. Liste ve metin kullanıcıya gösterilir;
  * "Gönder"e basılınca her forwarder'a ayrı mail gider ve her biri için "yanıt bekleniyor" kaydı açılır.
  */
-export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: string; onSent: () => void }) {
-  const c = useAsync(() => mailApi.costCandidates(shipmentId), [shipmentId])
+export default function CostRequestCard({ shipmentId, onSent, kind = 'airfreight' }: { shipmentId: string; onSent: () => void; kind?: 'airfreight' | 'dob' }) {
+  const dob = kind === 'dob'
+  const who = dob ? 'varış acentası' : 'forwarder'
+  const c = useAsync(() => mailApi.costCandidates(shipmentId, kind), [shipmentId, kind])
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [showAll, setShowAll] = useState(false)
   const [subject, setSubject] = useState('')
@@ -33,16 +35,16 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
 
   async function send() {
     const names = d.candidates.filter((x) => picked.has(x.id)).map((x) => x.name)
-    if (!window.confirm(`Maliyet sorgusu şu ${names.length} forwarder'a ayrı ayrı gönderilecek:\n\n${names.join('\n')}\n\nDevam edilsin mi?`)) return
+    if (!window.confirm(`${dob ? 'DOB sorgusu' : 'Maliyet sorgusu'} şu ${names.length} tarafa ayrı ayrı gönderilecek:\n\n${names.join('\n')}\n\nDevam edilsin mi?`)) return
     setBusy(true); setError(null); setResults(null)
-    try { const r = await mailApi.sendCostRequest({ shipment_id: shipmentId, party_ids: [...picked], subject, body }); setResults(r.results); c.reload(); onSent() }
+    try { const r = await mailApi.sendCostRequest({ shipment_id: shipmentId, party_ids: [...picked], subject, body, kind }); setResults(r.results); c.reload(); onSent() }
     catch (e) { setError(e instanceof ApiError ? e : new ApiError(0, 'Gönderilemedi')) } finally { setBusy(false) }
   }
 
   return (
     <Card>
       <div className="flex flex-col gap-3.5">
-        <SectionTitle>Forwarder'lara maliyet sor{d.origin_country ? ` · ${d.origin_country}` : ''}</SectionTitle>
+        <SectionTitle>{dob ? 'Varış acentalarına DOB fiyatı sor' : "Forwarder'lara maliyet sor"}{d.origin_country ? ` · ${d.origin_country}` : ''}</SectionTitle>
         {!d.mailbox_connected && <span role="status" className="text-sm text-warn">Posta kutusu bağlı değil; gönderim için E-posta sayfasından bağlayın.</span>}
         {error && <ErrorState message={error.message} details={error.details} />}
         {results && (
@@ -50,9 +52,9 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
             {results.map((r) => <li key={r.name} className={r.ok ? 'text-ok' : 'text-bad'}>{r.ok ? `Gönderildi: ${r.name} (${r.to.join(', ')})` : `Gönderilemedi: ${r.name} — ${r.error ?? ''}`}</li>)}
           </ul>
         )}
-        {d.candidates.length === 0 ? <span className="text-sm text-ink-2">Kayıtlı forwarder yok. Taraflar sayfasından "forwarder" rolüyle ekleyin.</span> : (
+        {d.candidates.length === 0 ? <span className="text-sm text-ink-2">Kayıtlı {who} yok. Taraflar sayfasından "{dob ? 'Varış acentası' : 'forwarder'}" rolüyle, ülkesi ve e-posta adresiyle ekleyin.</span> : (
           <>
-            {local.length === 0 && <span className="text-sm text-warn">Kalkış ülkesinde kayıtlı forwarder bulunamadı; tüm forwarder'lar listeleniyor.</span>}
+            {local.length === 0 && <span className="text-sm text-warn">{dob ? 'Varış' : 'Kalkış'} ülkesinde kayıtlı {who} bulunamadı; hepsi listeleniyor.</span>}
             <ul className="m-0 flex list-none flex-col p-0">
               {list.map((x) => (
                 <li key={x.id} className="border-t border-line py-2 first:border-t-0">
@@ -72,7 +74,7 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
             </ul>
             {local.length > 0 && local.length < d.candidates.length && (
               <button type="button" className="cursor-pointer self-start border-0 bg-transparent p-0 text-[13px] font-semibold text-brand underline" onClick={() => setShowAll((v) => !v)}>
-                {showAll ? 'Yalnız kalkış ülkesindekileri göster' : `Diğer ülkelerdeki ${d.candidates.length - local.length} forwarder'ı da göster`}
+                {showAll ? `Yalnız ${dob ? 'varış' : 'kalkış'} ülkesindekileri göster` : `Diğer ülkelerdeki ${d.candidates.length - local.length} kaydı da göster`}
               </button>
             )}
             {editing ? (
@@ -92,7 +94,7 @@ export default function CostRequestCard({ shipmentId, onSent }: { shipmentId: st
               <Button onClick={send} disabled={busy || picked.size === 0 || !d.mailbox_connected}><Send size={15} aria-hidden /> {busy ? 'Gönderiliyor…' : `Seçilenlere gönder (${picked.size})`}</Button>
               <Button variant="secondary" onClick={() => setEditing((v) => !v)} disabled={busy}>{editing ? 'Metni kapat' : 'Metni düzenle'}</Button>
             </div>
-            <span className="hint">Her forwarder'a ayrı mail gider; birbirlerini görmezler. Tek irtibat kişisi varsa mail adıyla ("Dear …,") başlar. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
+            <span className="hint">{dob ? 'Acentadan DOB maliyeti, seçtiği havalimanı, gümrük süresi ve AWB için consignee bilgisi istenir. ' : ''}Her tarafa ayrı mail gider; birbirlerini görmezler. Tek irtibat kişisi varsa mail adıyla ("Dear …,") başlar. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
           </>
         )}
       </div>

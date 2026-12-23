@@ -37,7 +37,7 @@ const FEE = {
  */
 export const COST_SCHEMA = {
   type: 'object', additionalProperties: false,
-  required: ['declined', 'currency', 'stated_total', 'stated_weight_kg', 'includes', 'weight_break', 'options', 'common_fees', 'valid_until', 'notes', 'uncertain'],
+  required: ['declined', 'currency', 'stated_total', 'stated_weight_kg', 'includes', 'weight_break', 'options', 'common_fees', 'valid_until', 'notes', 'uncertain', 'consignee', 'airport', 'clearance_time'],
   properties: {
     declined: { type: 'boolean' }, currency: sOrNull, stated_total: nOrNull, stated_weight_kg: nOrNull,
     includes: { type: 'array', items: { type: 'string' } }, weight_break: sOrNull,
@@ -49,7 +49,7 @@ export const COST_SCHEMA = {
       },
     },
     common_fees: { type: 'array', items: FEE },
-    valid_until: sOrNull, notes: sOrNull,
+    valid_until: sOrNull, notes: sOrNull, consignee: sOrNull, airport: sOrNull, clearance_time: sOrNull,
     uncertain: { type: 'array', items: { type: 'string' } },
   },
 } as const
@@ -64,6 +64,7 @@ const SYSTEM = [
   'stated_total: an all-in or lump-sum total only if written; includes = what that total covers, as short phrases. stated_weight_kg: the weight the quote says it is based on.',
   'weight_break: the weight bracket the rates are quoted for, as written (e.g. "+300"), else null.',
   'currency: 3-letter ISO code (USD, EUR, MAD, KRW...), else null. declined: true only if they say they cannot quote. valid_until: YYYY-MM-DD only if a full date is given.',
+  'Port agent (delivery on board) replies: put every listed charge in common_fees, options = []. consignee: the consignee address block they give for the air waybill, copied as written with lines joined by " | ", else null. airport: the arrival airport they choose (IATA code if written). clearance_time: customs clearance time as written.',
   'notes: one short Turkish sentence with conditions (e.g. rates may change, no DG), else null. uncertain: at most 3 short Turkish items.',
 ].join('\n')
 
@@ -131,6 +132,10 @@ export type CostSuggestion = {
   carrier: string | null; routing: string | null; transit_time: string | null; valid_until: string | null; notes: string | null
   weight_break: string | null; stated_weight_kg: number | null; includes: string[]; suppliers: number
   options: CostOption[]; common_fees: CostFee[]; uncertain: string[]
+  /** Varış acentasının yazdığı consignee bloğu, seçtiği havalimanı ve gümrük süresi (yalnız mailde yazıyorsa). */
+  consignee: string | null; airport: string | null; clearance_time: string | null
+  /** Seçeneksiz yanıtta (DOB) ücret kalemlerinin kodda hesaplanan toplamı. */
+  fees_total: number | null
 }
 const str = (v: unknown, max: number): string | null => (typeof v === 'string' && v.trim() ? v.trim().replace(/\s+/g, ' ').slice(0, max) : null)
 const pos = (v: unknown, max: number): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= max ? v : null)
@@ -185,10 +190,16 @@ export function costFromExtraction(raw: unknown, ctx: CostContext): CostSuggesti
   if (unknown.length) uncertain.unshift(`Neye göre çarpılacağı bilinmeyen ücretler toplama katılmadı: ${[...new Set(unknown.map((f) => `${f.label} ${f.amount}${f.unit ? ` ${f.unit}` : ''}`))].slice(0, 5).join(', ')}. Aşağıdan seçin; sistem hatırlar.`)
   if (all.some((f) => f.basis === 'per_supplier')) uncertain.push(`Tedarikçi başına ücretler ${suppliers} toplama adresiyle çarpıldı.`)
   if (options.length > 0 && kg == null) uncertain.unshift('İşte ücrete esas ağırlık yok; toplam hesaplanamadı.')
-  const hasPrice = stated != null || options.some((x) => x.rate_per_kg != null)
+  // Seçeneksiz yanıt (varış acentası): kalemler tek tek yazılmış, toplam yazılmamışsa kalemler kodda toplanır.
+  const feesTotal = options.length === 0 && common.some((f) => f.basis !== 'unknown') && (kg != null || !common.some((f) => f.basis === 'per_kg')) ? r2(feeSum(common, kg ?? 0)) : null
+  if (stated != null && feesTotal != null && Math.abs(stated - feesTotal) > 0.5 && !unknown.length) uncertain.unshift(`Mailde yazan toplam ${n(stated)}, kalemlerin toplamı ${n(feesTotal)}; farkı kontrol edin.`)
+  const cons = typeof o.consignee === 'string' && o.consignee.trim() ? o.consignee.split('|').map((l) => l.trim().replace(/\s+/g, ' ')).filter(Boolean).join('\n').slice(0, 600) : null
+  const ap = str(o.airport, 40)
+  const hasPrice = stated != null || feesTotal != null || options.some((x) => x.rate_per_kg != null)
   return {
     has_price: hasPrice, declined: o.declined === true && !hasPrice, currency: cur,
-    amount: stated != null ? r2(stated) : best?.total ?? null, amount_computed: stated == null && best != null,
+    amount: stated != null ? r2(stated) : best?.total ?? feesTotal, amount_computed: stated == null && (best != null || feesTotal != null), fees_total: feesTotal,
+    consignee: cons, airport: ap, clearance_time: str(o.clearance_time, 80),
     rate_per_kg: best?.rate_per_kg ?? null, chargeable_kg: kg != null ? r2(kg) : null,
     carrier: best?.carrier ?? null, routing: best?.routing ?? null, transit_time: best?.transit_time ?? null,
     valid_until: validDate, notes: str(o.notes, 400), weight_break: wb, stated_weight_kg: statedKg,

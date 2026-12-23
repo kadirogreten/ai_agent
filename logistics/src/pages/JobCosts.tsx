@@ -168,6 +168,36 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
     setForm({ quote: { ...x, amount: opt ? opt.total : g.amount, currency: ((CURRENCIES as readonly string[]).includes(g.currency ?? '') ? g.currency as Currency : x.currency), rate_per_kg: opt ? opt.rate_per_kg : g.rate_per_kg, chargeable_kg: g.chargeable_kg ?? x.chargeable_kg,
       carrier: opt ? opt.carrier : g.carrier, routing: opt ? opt.routing : g.routing, transit_time: opt ? opt.transit_time : g.transit_time, valid_until: g.valid_until, notes: note || null } })
   }
+  const feeBlock = (x: CostQuote) => {
+    const g = x.reply!.suggestion!
+                                        const seen = new Set<string>()
+                                        const fees = [...(g.common_fees ?? []), ...g.options.flatMap((o) => o.fees ?? [])].filter((f) => f.unit_key !== undefined && !seen.has(`${f.label}|${f.unit_key}`) && !!seen.add(`${f.label}|${f.unit_key}`))
+                                        if (fees.length === 0) return null
+                                        return (
+                                          <details className="rounded-md border border-brand-100 bg-surface px-2.5 py-1.5" open={fees.some((f) => f.basis === 'unknown')}>
+                                            <summary className="cursor-pointer text-[12.5px] font-semibold">Ücret kalemleri ve neye göre çarpıldıkları ({fees.length})</summary>
+                                            <span className="mt-1.5 flex flex-col gap-1">
+                                              {fees.map((f) => (
+                                                <label key={`${f.label}|${f.unit_key}`} className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                                                  <span><strong className="font-medium">{f.label}</strong> <span className="tabular-nums">{f.amount}</span> <span className="text-ink-3">{f.unit ?? '(birim yazılmamış)'}</span></span>
+                                                  <select aria-label={`${f.label} neye göre çarpılsın`} className={`field h-8 w-auto py-0 text-[12.5px] ${f.basis === 'unknown' ? 'border-warn' : ''}`} value={f.basis} disabled={busy === x.id} onChange={(e) => teach(x, f, e.target.value)}>
+                                                    {FEE_BASES.map((b) => <option key={b} value={b}>{FEE_BASIS_LABEL[b]}</option>)}
+                                                  </select>
+                                                </label>
+                                              ))}
+                                              <span className="text-[12px] text-ink-3">Bir seçimi değiştirdiğinizde aynı birim yazan tüm ücretler için hatırlanır ve toplamlar yeniden hesaplanır. Tedarikçi başına ücretler {g.suppliers ?? 1} toplama adresiyle çarpılır.</span>
+                                            </span>
+                                          </details>
+                                        )
+  }
+  const saveConsignee = async (x: CostQuote) => {
+    try { await mailApi.applyConsignee(x.reply!.message_id); window.alert(`Consignee bilgisi ${x.party.name} kaydına işlendi.`) }
+    catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.details?.length && window.confirm(`${x.party.name} kaydında başka bir consignee bloğu var. Üzerine yazılsın mı?`)) {
+        try { await mailApi.applyConsignee(x.reply!.message_id, true) } catch (e2) { window.alert(e2 instanceof ApiError ? e2.message : 'Kaydedilemedi') }
+      } else window.alert(e instanceof ApiError ? e.message : 'Kaydedilemedi')
+    }
+  }
   // "Öğretme": bir birimin neye göre çarpılacağı seçilince kuruluş için hatırlanır ve toplamlar yeniden hesaplanır (token harcamaz).
   const teach = (x: CostQuote, f: CostFee, basis: string) => act(x.id, () => mailApi.setFeeRule(f.unit ?? '', basis))
   const readReply = (x: CostQuote) => act(x.id, () => mailApi.readCost(x.reply!.message_id))
@@ -181,6 +211,7 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
         <Button onClick={() => setForm({})}><Plus size={16} aria-hidden /> Maliyet sor / ekle</Button>
       </div>
       <CostRequestCard shipmentId={detail.shipment.id} onSent={() => { q.reload(); onChanged() }} />
+      {detail.shipment.delivery_mode === 'vessel' && <CostRequestCard kind="dob" shipmentId={detail.shipment.id} onSent={() => { q.reload(); onChanged() }} />}
       {error && <p role="alert" className="m-0 text-sm text-bad">{error}</p>}
       {q.status === 'error' && <ErrorState message={q.error.message} onRetry={q.reload} />}
       {q.status === 'loading' && !q.data ? <Loading />
@@ -211,7 +242,7 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                             <span className="mt-1.5 flex flex-col gap-1 rounded-lg border border-brand-100 bg-brand-50 px-3 py-2 text-[13px] text-ink">
                               <span className="font-semibold">Yanıt geldi{x.reply.from_email ? ` · ${x.reply.from_email}` : ''}{x.reply.received_at ? ` · ${fmtDate(x.reply.received_at)}` : ''}</span>
                               {x.reply.suggestion ? (
-                                x.reply.suggestion.declined ? <span>Forwarder fiyat veremeyeceğini yazmış görünüyor.</span>
+                                x.reply.suggestion.declined ? <span>Karşı taraf fiyat veremeyeceğini yazmış görünüyor.</span>
                                   : (x.reply.suggestion.options ?? []).length > 0 ? (
                                     <span className="flex flex-col gap-1.5">
                                       <span className="text-ink-2">Mailde {x.reply.suggestion.options.length} seçenek var. Toplamlar {x.reply.suggestion.chargeable_kg ?? '?'} kg üzerinden sistemde hesaplandı (navlun + yakıt + hat ücretleri + diğer ücretler).</span>
@@ -229,31 +260,10 @@ export default function JobCosts({ detail, presetPartyId, onChanged }: { detail:
                                         </table>
                                       </span>
                                       {x.reply.suggestion.uncertain.map((u) => <span key={u} className="text-warn">{u}</span>)}
-                                      {(() => {
-                                        const g = x.reply!.suggestion!
-                                        const seen = new Set<string>()
-                                        const fees = [...(g.common_fees ?? []), ...g.options.flatMap((o) => o.fees ?? [])].filter((f) => f.unit_key !== undefined && !seen.has(`${f.label}|${f.unit_key}`) && !!seen.add(`${f.label}|${f.unit_key}`))
-                                        if (fees.length === 0) return null
-                                        return (
-                                          <details className="rounded-md border border-brand-100 bg-surface px-2.5 py-1.5" open={fees.some((f) => f.basis === 'unknown')}>
-                                            <summary className="cursor-pointer text-[12.5px] font-semibold">Ücret kalemleri ve neye göre çarpıldıkları ({fees.length})</summary>
-                                            <span className="mt-1.5 flex flex-col gap-1">
-                                              {fees.map((f) => (
-                                                <label key={`${f.label}|${f.unit_key}`} className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-                                                  <span><strong className="font-medium">{f.label}</strong> <span className="tabular-nums">{f.amount}</span> <span className="text-ink-3">{f.unit ?? '(birim yazılmamış)'}</span></span>
-                                                  <select aria-label={`${f.label} neye göre çarpılsın`} className={`field h-8 w-auto py-0 text-[12.5px] ${f.basis === 'unknown' ? 'border-warn' : ''}`} value={f.basis} disabled={busy === x.id} onChange={(e) => teach(x, f, e.target.value)}>
-                                                    {FEE_BASES.map((b) => <option key={b} value={b}>{FEE_BASIS_LABEL[b]}</option>)}
-                                                  </select>
-                                                </label>
-                                              ))}
-                                              <span className="text-[12px] text-ink-3">Bir seçimi değiştirdiğinizde aynı birim yazan tüm ücretler için hatırlanır ve toplamlar yeniden hesaplanır. Tedarikçi başına ücretler {g.suppliers ?? 1} toplama adresiyle çarpılır.</span>
-                                            </span>
-                                          </details>
-                                        )
-                                      })()}
+                                      {feeBlock(x)}
                                     </span>
                                   )
-                                  : x.reply.suggestion.has_price ? <span>Okunan: <strong>{x.reply.suggestion.amount?.toLocaleString('tr-TR')} {x.reply.suggestion.currency ?? x.currency}</strong>{x.reply.suggestion.amount_computed ? ' (hesaplandı)' : ' (mailde yazan toplam)'}{x.reply.suggestion.includes?.length ? <span className="block text-ink-2">Kapsam: {x.reply.suggestion.includes.join(' · ')}</span> : null}{(x.reply.suggestion.uncertain ?? []).map((u) => <span key={u} className="block text-warn">{u}</span>)}{x.reply.suggestion.rate_per_kg != null ? ` · ${x.reply.suggestion.rate_per_kg}/kg` : ''}{x.reply.suggestion.carrier ? ` · ${x.reply.suggestion.carrier}` : ''}</span>
+                                  : x.reply.suggestion.has_price ? <span>Okunan: <strong>{x.reply.suggestion.amount?.toLocaleString('tr-TR')} {x.reply.suggestion.currency ?? x.currency}</strong>{x.reply.suggestion.amount_computed ? ' (hesaplandı)' : ' (mailde yazan toplam)'}{x.reply.suggestion.includes?.length ? <span className="block text-ink-2">Kapsam: {x.reply.suggestion.includes.join(' · ')}</span> : null}{(x.reply.suggestion.uncertain ?? []).map((u) => <span key={u} className="block text-warn">{u}</span>)}{x.reply.suggestion.rate_per_kg != null ? ` · ${x.reply.suggestion.rate_per_kg}/kg` : ''}{x.reply.suggestion.carrier ? ` · ${x.reply.suggestion.carrier}` : ''}{x.reply.suggestion.airport || x.reply.suggestion.clearance_time ? <span className="block text-ink-2">{[x.reply.suggestion.airport ? `Havalimanı: ${x.reply.suggestion.airport}` : null, x.reply.suggestion.clearance_time ? `Gümrük süresi: ${x.reply.suggestion.clearance_time}` : null].filter(Boolean).join(' · ')}</span> : null}{feeBlock(x)}{x.reply.suggestion.consignee ? <span className="mt-1 flex flex-col gap-1 rounded-md border border-brand-100 bg-surface px-2.5 py-1.5"><span className="text-[12.5px] font-semibold">Consignee (AWB için)</span><span className="whitespace-pre-wrap text-[12.5px] text-ink-2">{x.reply.suggestion.consignee}</span><button type="button" onClick={() => saveConsignee(x)} className="cursor-pointer self-start rounded-md border border-brand bg-surface px-2 py-1 text-[12px] font-semibold text-brand">Acenta kaydına işle</button></span> : null}</span>
                                   : <span>Mailde fiyat bulunamadı; maili açıp elle girin.</span>
                               ) : <span className="text-ink-2">Fiyat henüz okunmadı.</span>}
                             </span>

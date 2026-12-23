@@ -515,7 +515,19 @@ router.get('/outbox', handle(async ({ user, req }) => {
 // Kalkış ülkesindeki forwarder'lara SOP kalıbıyla sorgu. Her forwarder'a AYRI mail gider (birbirlerini görmezler).
 
 type Candidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; contacts: { name: string | null; email: string }[]; already_asked: boolean; in_origin: boolean }
-async function costCandidates(orgId: string, shipment: Row): Promise<Candidate[]> {
+type AskKind = 'airfreight' | 'dob'
+const askKind = (v: unknown): AskKind => (v === 'dob' ? 'dob' : 'airfreight')
+async function costCandidates(orgId: string, shipment: Row, kind: AskKind = 'airfreight'): Promise<Candidate[]> {
+  if (kind === 'dob') {
+    // Varış tarafı: varış ülkesindeki varış / bot acentaları.
+    const rows = await query<{ id: string; name: string; country: string | null; city: string | null; contacts: unknown; asked: boolean }>(
+      `SELECT p.id, p.name, p.country, p.city, p.contacts,
+              EXISTS (SELECT 1 FROM lg_cost_quotes q WHERE q.shipment_id = $2 AND q.party_id = p.id AND q.kind = 'dob') AS asked
+         FROM lg_parties p WHERE p.org_id = $1 AND p.is_active AND p.roles && ARRAY['destination_agent','boat_agent'] ORDER BY p.name`, [orgId, shipment.id])
+    const dest = countryKey(shipment.dest_country as string | null)
+    return rows.map((p) => ({ id: p.id, name: p.name, country: p.country, city: p.city, emails: contactEmails(p.contacts), contacts: contactList(p.contacts), already_asked: p.asked,
+      in_origin: !!dest && dest === countryKey(p.country) }))
+  }
   const rows = await query<{ id: string; name: string; country: string | null; city: string | null; contacts: unknown; asked: boolean }>(
     `SELECT p.id, p.name, p.country, p.city, p.contacts,
             EXISTS (SELECT 1 FROM lg_cost_quotes q WHERE q.shipment_id = $2 AND q.party_id = p.id AND q.kind = 'airfreight') AS asked
@@ -531,9 +543,10 @@ router.get('/cost-request/candidates', handle(async ({ user, req }) => {
   if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
   const s = await shipmentOf(user.orgId, sid)
   const who = await queryOne<{ full_name: string; org_name: string }>('SELECT u.full_name, o.name AS org_name FROM users u JOIN organizations o ON o.id = u.org_id WHERE u.id = $1', [user.userId])
-  const text = renderCostRequest('airfreight', await contextOf(s))
+  const kind = askKind(req.query.kind)
+  const text = renderCostRequest(kind, await contextOf(s))
   const a = await accountOf(user.orgId)
-  return { candidates: await costCandidates(user.orgId, s), origin_country: (s.origin_country as string | null) ?? null, mailbox_connected: !!a?.refresh_token_enc,
+  return { candidates: await costCandidates(user.orgId, s, kind), origin_country: ((kind === 'dob' ? s.dest_country : s.origin_country) as string | null) ?? null, mailbox_connected: !!a?.refresh_token_enc,
     subject: text.subject, body: `${text.body}\n${who?.full_name ?? ''}\n${who?.org_name ?? ''}`.trim() }
 }))
 
@@ -542,13 +555,14 @@ router.post('/cost-request/send', handle(async ({ user, req }) => {
   const sid = typeof b.shipment_id === 'string' ? b.shipment_id : ''
   if (!UUID_RE.test(sid)) throw new HttpError(400, 'Geçersiz kimlik')
   const ids = Array.isArray(b.party_ids) ? [...new Set(b.party_ids.filter((x): x is string => typeof x === 'string' && UUID_RE.test(x)))] : []
-  if (ids.length === 0 || ids.length > 20) throw new HttpError(400, 'Girdi geçersiz', ['1–20 arası forwarder seçin'])
+  const kind = askKind(b.kind)
+  if (ids.length === 0 || ids.length > 20) throw new HttpError(400, 'Girdi geçersiz', ['1–20 arası taraf seçin'])
   const v = validateReply({ subject: b.subject, body: b.body })
   if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
   const s = await shipmentOf(user.orgId, sid)
-  const all = await costCandidates(user.orgId, s)
+  const all = await costCandidates(user.orgId, s, kind)
   const chosen = ids.map((id) => all.find((c) => c.id === id))
-  if (chosen.some((c) => !c)) throw new HttpError(400, 'Seçilen taraflardan biri bulunamadı ya da forwarder değil')
+  if (chosen.some((c) => !c)) throw new HttpError(400, kind === 'dob' ? 'Seçilen taraflardan biri bulunamadı ya da varış acentası değil' : 'Seçilen taraflardan biri bulunamadı ya da forwarder değil')
   const { token, account } = await accessTokenFor(user.orgId)
   const results: { party_id: string; name: string; ok: boolean; to: string[]; error?: string }[] = []
   for (const c of chosen as Candidate[]) {
@@ -559,9 +573,9 @@ router.post('/cost-request/send', handle(async ({ user, req }) => {
       // Aynı iş + taraf için bekleyen sorgu kaydı yoksa açılır; yanıt gelince tutar bu kayda girilir.
       await query(
         `INSERT INTO lg_cost_quotes (shipment_id, party_id, kind, status, created_by)
-         SELECT $1, $2, 'airfreight', 'requested', $3 WHERE NOT EXISTS (SELECT 1 FROM lg_cost_quotes WHERE shipment_id = $1 AND party_id = $2 AND kind = 'airfreight')`, [s.id, c.id, user.userId])
-      await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, party_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,'cost_request',$5,$6,$7,$8)`,
-        [user.orgId, account.id, s.id, c.id, c.contacts.map((x) => (x.name ? `${x.name} <${x.email}>` : x.email)).join(', '), v.subject, personalizeGreeting(v.body, c.contacts), user.userId])
+         SELECT $1, $2, $4, 'requested', $3 WHERE NOT EXISTS (SELECT 1 FROM lg_cost_quotes WHERE shipment_id = $1 AND party_id = $2 AND kind = $4)`, [s.id, c.id, user.userId, kind])
+      await query(`INSERT INTO lg_mail_outbox (org_id, account_id, shipment_id, party_id, kind, to_email, subject, body_text, sent_by) VALUES ($1,$2,$3,$4,$9,$5,$6,$7,$8)`,
+        [user.orgId, account.id, s.id, c.id, c.contacts.map((x) => (x.name ? `${x.name} <${x.email}>` : x.email)).join(', '), v.subject, personalizeGreeting(v.body, c.contacts), user.userId, kind === 'dob' ? 'dob_request' : 'cost_request'])
       results.push({ party_id: c.id, name: c.name, ok: true, to: c.emails })
     } catch (e) {
       results.push({ party_id: c.id, name: c.name, ok: false, to: c.emails, error: e instanceof HttpError ? [e.message, ...(e.details ?? [])].join(' · ').slice(0, 300) : 'Gönderilemedi' })
@@ -714,8 +728,8 @@ router.post('/messages/:id/extract', handle(async ({ user, req }) => {
  * adresi ya da şirket alan adıysa mail o maliyet kaydına bağlanır. Sorgudan önce gelmiş mailler sayılmaz.
  */
 async function detectCostReplies(orgId: string): Promise<number> {
-  const pending = await query<{ quote_id: string; shipment_id: string; requested_at: Date; contacts: unknown }>(
-    `SELECT q.id AS quote_id, q.shipment_id, q.requested_at, p.contacts FROM lg_cost_quotes q JOIN lg_parties p ON p.id = q.party_id
+  const pending = await query<{ quote_id: string; shipment_id: string; requested_at: Date; contacts: unknown; kind: string }>(
+    `SELECT q.id AS quote_id, q.shipment_id, q.requested_at, p.contacts, q.kind FROM lg_cost_quotes q JOIN lg_parties p ON p.id = q.party_id
       JOIN lg_shipments s ON s.id = q.shipment_id WHERE s.org_id = $1 AND q.status = 'requested'`, [orgId])
   if (pending.length === 0) return 0
   const mails = await query<{ id: string; shipment_id: string; from_email: string | null; received_at: Date | null }>(
@@ -728,7 +742,8 @@ async function detectCostReplies(orgId: string): Promise<number> {
     const hit = matchQuoteSender(m.from_email, cands)
     if (!hit) continue
     await query('UPDATE lg_mail_messages SET quote_id = $2 WHERE id = $1', [m.id, hit])
-    await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Forwarder yanıtı geldi; Maliyet sekmesinden inceleyin' WHERE id = $1 AND stage = 'maliyet'`, [m.shipment_id])
+    const who = pending.find((p) => p.quote_id === hit)?.kind === 'dob' ? 'Varış acentası (DOB)' : 'Forwarder'
+    await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = $2 WHERE id = $1 AND stage = 'maliyet'`, [m.shipment_id, `${who} yanıtı geldi; Maliyet sekmesinden inceleyin`])
     n += 1
   }
   return n
@@ -821,6 +836,22 @@ async function readCost(orgId: string, userId: string | null, messageId: string)
 router.post('/messages/:id/read-cost', handle(async ({ user, req }) => {
   if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
   return readCost(user.orgId, user.userId, req.params.id)
+}))
+
+/** Varış acentasının yanıtında yazdığı consignee bloğunu, kullanıcı isteyince o acentanın kaydına işler (AWB ve program onayı buradan beslenir). */
+router.post('/messages/:id/apply-consignee', handle(async ({ user, req }) => {
+  if (!UUID_RE.test(req.params.id ?? '')) throw new HttpError(400, 'Geçersiz kimlik')
+  const m = await queryOne<{ cost_suggestion: CostSuggestion | null; party_id: string | null; name: string | null; consignee_block: string | null }>(
+    `SELECT m.cost_suggestion, q.party_id, p.name, p.consignee_block FROM lg_mail_messages m JOIN lg_cost_quotes q ON q.id = m.quote_id JOIN lg_parties p ON p.id = q.party_id
+      WHERE m.id = $1 AND m.org_id = $2 AND p.org_id = $2`, [req.params.id, user.orgId])
+  if (!m?.party_id) throw new HttpError(404, 'Mail ya da acenta bulunamadı')
+  const block = m.cost_suggestion?.consignee
+  if (!block) throw new HttpError(409, 'Bu yanıtta consignee bilgisi okunmadı')
+  const overwrite = (req.body as Row | undefined)?.overwrite === true
+  if (m.consignee_block?.trim() && m.consignee_block.trim() !== block && !overwrite) throw new HttpError(409, 'Acentada kayıtlı bir consignee bloğu var', ['Üzerine yazmak için onaylayın'])
+  await query('UPDATE lg_parties SET consignee_block = $2 WHERE id = $1', [m.party_id, block])
+  console.log('[mail] consignee acentaya işlendi', m.party_id, 'yapan', user.userId)
+  return { saved: true, party: m.name, consignee_block: block }
 }))
 
 /** Eşitleme sonrası: yanıtları eşle; ayar açıksa okunmamış yanıtları (tur başına en çok 5) kendiliğinden okut. */
@@ -1144,7 +1175,8 @@ async function scheduleDraft(orgId: string, userId: string, shipmentId: string) 
   const c = m?.booking_confirm ?? null
   if (!m || !c) return { can_send: false, reason: null as string | null, mail: m, subject: null, body: null, has_consignee: false, already_sent_at: sent?.sent_at ?? null, shipment: s, to: null as string | null }
   const bk = await queryOne<{ forwarder_party_id: string | null; consignee_block: string | null; dest_agent: string | null }>(
-    `SELECT b.forwarder_party_id, a.consignee_block, a.name AS dest_agent FROM lg_bookings b LEFT JOIN lg_parties a ON a.id = b.dest_agent_party_id WHERE b.shipment_id = $1`, [s.id])
+    `SELECT b.forwarder_party_id, a.consignee_block, a.name AS dest_agent FROM lg_bookings b LEFT JOIN lg_parties a ON a.id = COALESCE(b.dest_agent_party_id,
+       (SELECT q.party_id FROM lg_cost_quotes q WHERE q.shipment_id = b.shipment_id AND q.kind IN ('dob','customs') AND q.selected ORDER BY q.updated_at DESC LIMIT 1)) WHERE b.shipment_id = $1`, [s.id])
   // Consignee: işte özel olarak yazılmışsa o, yoksa rezervasyonda seçili varış acentasının kayıtlı bilgisi.
   const consignee = ((s.consignee_block as string | null) ?? '').trim() || (bk?.consignee_block ?? '').trim() || null
   const fwd = bk?.forwarder_party_id ? await queryOne<{ contacts: unknown }>('SELECT contacts FROM lg_parties WHERE id = $1 AND org_id = $2', [bk.forwarder_party_id, orgId]) : null

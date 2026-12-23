@@ -123,9 +123,10 @@ export const mailApi = {
   sendSchedule: (p: { shipment_id: string; subject: string; body: string; again: boolean }) => authed<{ sent: boolean; to: string | null }>('POST', '/api/mail/schedule-confirm/send', p),
   readBooking: (id: string) => authed<{ applied: string[] }>('POST', `/api/mail/messages/${id}/read-booking`),
   setFeeRule: (unit: string, basis: string) => authed<{ recomputed: number }>('PUT', '/api/mail/fee-rules', { unit, basis }),
+  applyConsignee: (id: string, overwrite = false) => authed<{ saved: boolean; party: string | null; consignee_block: string }>('POST', `/api/mail/messages/${id}/apply-consignee`, { overwrite }),
   readCost: (id: string) => authed<{ suggestion: CostSuggestion; usage: LlmUsage; cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-cost`),
-  costCandidates: (shipmentId: string) => authed<{ candidates: CostCandidate[]; origin_country: string | null; mailbox_connected: boolean; subject: string; body: string }>('GET', `/api/mail/cost-request/candidates?shipment_id=${shipmentId}`),
-  sendCostRequest: (p: { shipment_id: string; party_ids: string[]; subject: string; body: string }) =>
+  costCandidates: (shipmentId: string, kind: 'airfreight' | 'dob' = 'airfreight') => authed<{ candidates: CostCandidate[]; origin_country: string | null; mailbox_connected: boolean; subject: string; body: string }>('GET', `/api/mail/cost-request/candidates?shipment_id=${shipmentId}&kind=${kind}`),
+  sendCostRequest: (p: { shipment_id: string; party_ids: string[]; subject: string; body: string; kind?: 'airfreight' | 'dob' }) =>
     authed<{ results: { party_id: string; name: string; ok: boolean; to: string[]; error?: string }[] }>('POST', '/api/mail/cost-request/send', p),
   outbox: (shipmentId: string) => authed<{ rows: OutboxRow[] }>('GET', `/api/mail/outbox?shipment_id=${shipmentId}`),
   savePrefs: (p: { sync_interval_minutes: number; removed_retention_days: number | null }) => authed<MailSettings>('PUT', '/api/mail/preferences', p),
