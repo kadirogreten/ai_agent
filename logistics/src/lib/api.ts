@@ -92,6 +92,9 @@ export type MailMessage = {
   shipment: { id: string; reference: string; vessel_name: string | null } | null
 }
 export type CostCandidate = { id: string; name: string; country: string | null; city: string | null; emails: string[]; contacts: { name: string | null; email: string }[]; already_asked: boolean; in_origin: boolean }
+export type OpsMailTarget = 'customer' | 'dest_agent' | 'forwarder'
+export type OpsMailKind = 'status_update' | 'pre_alert' | 'pod_request'
+export type OpsMailInfo = { can_send: boolean; reason: string | null; name: string | null; to: string[]; cc: string[]; mode: 'reply' | 'new'; reply_subject: string | null; sent: { kind: string; subject: string; to_email: string | null; sent_at: string }[] }
 export type OutboxRow = { id: string; kind: string; to_email: string | null; subject: string; body_text: string; sent_at: string; sent_by_name: string | null; attachment_name: string | null }
 export type LlmSpend = { calls: number; cost: number; unpriced: number; month_calls: number; month_cost: number; month_tokens: number }
 export type LlmUsageRow = { id: string; created_at: string; model: string; input_tokens: number; cached_tokens: number; output_tokens: number; reasoning_tokens: number; cost_usd: number | null; mail_subject: string | null; user_name: string | null }
@@ -123,6 +126,8 @@ export const mailApi = {
   sendSchedule: (p: { shipment_id: string; subject: string; body: string; again: boolean }) => authed<{ sent: boolean; to: string | null }>('POST', '/api/mail/schedule-confirm/send', p),
   readBooking: (id: string) => authed<{ applied: string[] }>('POST', `/api/mail/messages/${id}/read-booking`),
   setFeeRule: (unit: string, basis: string) => authed<{ recomputed: number }>('PUT', '/api/mail/fee-rules', { unit, basis }),
+  opsMail: (shipmentId: string, target: OpsMailTarget) => authed<OpsMailInfo>('GET', `/api/mail/ops-mail?shipment_id=${shipmentId}&target=${target}`),
+  sendOpsMail: (p: { shipment_id: string; target: OpsMailTarget; kind: OpsMailKind; subject: string; body: string; reply_all?: boolean; again?: boolean }) => authed<{ sent: boolean; to: string }>('POST', '/api/mail/ops-mail/send', p),
   applyConsignee: (id: string, overwrite = false) => authed<{ saved: boolean; party: string | null; consignee_block: string }>('POST', `/api/mail/messages/${id}/apply-consignee`, { overwrite }),
   readCost: (id: string) => authed<{ suggestion: CostSuggestion; usage: LlmUsage; cost_usd: number | null }>('POST', `/api/mail/messages/${id}/read-cost`),
   costCandidates: (shipmentId: string, kind: 'airfreight' | 'dob' = 'airfreight') => authed<{ candidates: CostCandidate[]; origin_country: string | null; mailbox_connected: boolean; subject: string; body: string }>('GET', `/api/mail/cost-request/candidates?shipment_id=${shipmentId}&kind=${kind}`),

@@ -1158,7 +1158,7 @@ router.get('/booking-confirm', handle(async ({ user, req }) => {
   const requested = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'booking_request' ORDER BY sent_at DESC LIMIT 1`, [sid])
   // Müşteriye uçuş bilgisi, onun son mailine yanıt olarak gider.
   const customer = await queryOne<{ id: string }>(
-    `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [user.orgId, sid])
+    `SELECT id FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL AND COALESCE(from_email, '') !~* '^(postmaster|mailer-daemon)@' ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [user.orgId, sid])
   const sched = await queryOne<{ sent_at: Date }>(`SELECT sent_at FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'schedule_confirm' ORDER BY sent_at DESC LIMIT 1`, [sid])
   const info = await queryOne<{ sent_at: Date; to_email: string | null }>(`SELECT sent_at, to_email FROM lg_mail_outbox WHERE shipment_id = $1 AND kind = 'flight_info' ORDER BY sent_at DESC LIMIT 1`, [sid])
   return { reply: reply ?? null, requested_at: requested?.sent_at ?? null, customer_mail_id: customer?.id ?? null, schedule_confirmed_at: sched?.sent_at ?? null, flight_info_sent_at: info?.sent_at ?? null, flight_info_to: info?.to_email ?? null }
@@ -1220,6 +1220,82 @@ router.post('/schedule-confirm/send', handle(async ({ user, req }) => {
   else await query(`UPDATE lg_shipments SET waiting_on = 'you', next_step = 'Uçuş programı onaylandı ama consignee bilgisi gönderilmedi; varış acentasını seçip forwarder''a iletin' WHERE id = $1 AND stage = 'rezervasyon'`, [d.shipment.id])
   console.log('[mail] uçuş programı onayı gönderildi', d.shipment.reference, 'yapan', user.userId)
   return { sent: true, to: d.to }
+}))
+
+// ── Operasyon mailleri: durum bildirimi, toplama bildirimi, pre-alert, POD talebi ─────────────────────────────
+// Metin ortak şablondan arayüzde üretilir, kullanıcı görür/düzeltir; alıcıyı HER ZAMAN sunucu belirler (istemciden adres alınmaz).
+// Müşteriye gidenler talep zincirine yanıt olarak; acentaya/forwarder'a gidenler varsa onların son mailine yanıt, yoksa yeni mail olarak gider.
+
+const OPS_KINDS = ['status_update', 'pre_alert', 'pod_request'] as const
+type OpsKind = typeof OPS_KINDS[number]
+type OpsTarget = 'customer' | 'dest_agent' | 'forwarder'
+const opsTargetOf = (v: unknown): OpsTarget | null => (v === 'customer' || v === 'dest_agent' || v === 'forwarder' ? v : null)
+const REPLY_COLS = 'id, subject, from_name, from_email, body_preview, body_text, received_at, cc_emails, provider_message_id, shipment_id, replied_at, removed_at'
+
+async function opsRoute(orgId: string, shipmentId: string, target: OpsTarget) {
+  const s = await shipmentOf(orgId, shipmentId)
+  const a = await accountOf(orgId)
+  const connected = !!a?.refresh_token_enc
+  if (target === 'customer') {
+    const m = await queryOne<ReplySource>(
+      `SELECT ${REPLY_COLS} FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND quote_id IS NULL AND NOT booking_reply AND removed_at IS NULL
+          AND COALESCE(from_email, '') !~* '^(postmaster|mailer-daemon)@' ORDER BY (offer_id IS NOT NULL) DESC, received_at DESC NULLS LAST LIMIT 1`, [orgId, s.id])
+    const reason = !connected ? 'Posta kutusu bağlı değil' : !m?.from_email ? 'Bu işe bağlı bir müşteri maili yok; bildirim yanıt olarak gönderilemiyor' : null
+    return { s, mail: m ?? null, party: null as { id: string; name: string; contacts: unknown } | null, name: m?.from_name ?? null, to: m?.from_email ? [m.from_email] : [], cc: m?.cc_emails ?? [], mode: 'reply' as 'reply' | 'new', reason }
+  }
+  const party = await queryOne<{ id: string; name: string; contacts: unknown }>(
+    target === 'dest_agent'
+      ? `SELECT p.id, p.name, p.contacts FROM lg_parties p WHERE p.org_id = $1 AND p.id = COALESCE((SELECT dest_agent_party_id FROM lg_bookings WHERE shipment_id = $2),
+           (SELECT party_id FROM lg_cost_quotes WHERE shipment_id = $2 AND kind IN ('dob','customs') AND selected ORDER BY updated_at DESC LIMIT 1))`
+      : `SELECT p.id, p.name, p.contacts FROM lg_parties p WHERE p.org_id = $1 AND p.id = COALESCE((SELECT forwarder_party_id FROM lg_bookings WHERE shipment_id = $2),
+           (SELECT party_id FROM lg_cost_quotes WHERE shipment_id = $2 AND kind = 'airfreight' AND selected ORDER BY updated_at DESC LIMIT 1))`, [orgId, s.id])
+  const label = target === 'dest_agent' ? 'Varış acentası' : 'Forwarder'
+  if (!party) return { s, mail: null, party: null, name: null, to: [] as string[], cc: [] as string[], mode: 'new' as 'reply' | 'new', reason: `${label} seçilmedi; Operasyon → Rezervasyon'dan seçin` }
+  const emails = contactEmails(party.contacts)
+  // Bu taraftan bu işe gelmiş son mail varsa aynı zincirde yanıtlanır.
+  const m = emails.length ? await queryOne<ReplySource>(
+    `SELECT ${REPLY_COLS} FROM lg_mail_messages WHERE org_id = $1 AND shipment_id = $2 AND removed_at IS NULL AND lower(from_email) = ANY($3::text[]) ORDER BY received_at DESC NULLS LAST LIMIT 1`, [orgId, s.id, emails]) : null
+  const reason = !connected ? 'Posta kutusu bağlı değil' : emails.length === 0 ? `${party.name} kaydında e-posta adresi yok` : null
+  return { s, mail: m ?? null, party, name: party.name, to: m?.from_email ? [m.from_email] : emails, cc: [] as string[], mode: (m ? 'reply' : 'new') as 'reply' | 'new', reason }
+}
+
+router.get('/ops-mail', handle(async ({ user, req }) => {
+  const sid = typeof req.query.shipment_id === 'string' ? req.query.shipment_id : ''
+  const target = opsTargetOf(req.query.target)
+  if (!UUID_RE.test(sid) || !target) throw new HttpError(400, 'Girdi geçersiz')
+  const r = await opsRoute(user.orgId, sid, target)
+  const sent = await query<Row>(`SELECT kind, subject, to_email, sent_at FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND kind = ANY($3::text[]) ORDER BY sent_at DESC LIMIT 30`, [user.orgId, sid, [...OPS_KINDS]])
+  return { can_send: !r.reason, reason: r.reason, name: r.name, to: r.to, cc: r.cc, mode: r.mode, reply_subject: r.mail ? replySubject(r.mail.subject, r.s.reference as string) : null, sent }
+}))
+
+router.post('/ops-mail/send', handle(async ({ user, req }) => {
+  const b = (req.body ?? {}) as Row
+  const sid = typeof b.shipment_id === 'string' ? b.shipment_id : ''
+  const target = opsTargetOf(b.target)
+  const kind = (OPS_KINDS as readonly string[]).includes(b.kind as string) ? b.kind as OpsKind : null
+  if (!UUID_RE.test(sid) || !target || !kind) throw new HttpError(400, 'Girdi geçersiz')
+  const v = validateReply({ subject: b.subject, body: b.body })
+  if (v.ok === false) throw new HttpError(400, 'Girdi geçersiz', v.errors)
+  const r = await opsRoute(user.orgId, sid, target)
+  if (r.reason) throw new HttpError(409, r.reason)
+  // Aynı bildirim ikinci kez gitmesin: aynı tür + aynı konu daha önce gönderildiyse sorulur.
+  const dup = await queryOne(`SELECT 1 AS x FROM lg_mail_outbox WHERE org_id = $1 AND shipment_id = $2 AND kind = $3 AND subject = $4 LIMIT 1`, [user.orgId, sid, kind, v.subject])
+  if (dup && b.again !== true) throw new HttpError(409, 'Bu bildirim daha önce gönderildi; yeniden göndermek için onaylayın', ['again'])
+  const { token, account } = await accessTokenFor(user.orgId)
+  let to = r.to.join(', ')
+  let body = v.body
+  if (r.mail) {
+    const quoted = r.mail.body_text ? `<br><hr><div style="font-family:Calibri,Arial,sans-serif;font-size:10pt;color:#555">${quoteHeader(r.mail)}</div>${textToHtml(r.mail.body_text.slice(0, 20_000))}` : ''
+    const replyAll = target === 'customer' && b.reply_all === true && r.cc.length > 0
+    await graphWrite(token, 'POST', `/me/messages/${encodeURIComponent(r.mail.provider_message_id)}/${replyAll ? 'replyAll' : 'reply'}`, { message: { subject: v.subject, body: { contentType: 'html', content: `${textToHtml(body)}${quoted}` } } })
+    if (replyAll) to = [...r.to, ...r.cc].join(', ')
+  } else {
+    body = personalizeGreeting(v.body, contactList(r.party!.contacts))
+    await graphWrite(token, 'POST', '/me/sendMail', { saveToSentItems: true, message: { subject: v.subject, body: { contentType: 'html', content: textToHtml(body) }, toRecipients: r.to.map((address) => ({ emailAddress: { address } })) } })
+  }
+  await recordOutbox({ orgId: user.orgId, accountId: account.id, shipmentId: sid, replyToId: r.mail?.id ?? null, partyId: r.party?.id ?? null, kind, to, subject: v.subject, body, userId: user.userId })
+  console.log('[mail] operasyon maili gönderildi', r.s.reference, kind, target, 'yapan', user.userId)
+  return { sent: true, to }
 }))
 
 export default router

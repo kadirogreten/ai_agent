@@ -255,7 +255,7 @@ export function renderPreAlert(c: MsgContext): { subject: string; body: string }
 export function renderPodRequest(c: MsgContext): { subject: string; body: string } {
   return {
     subject: subject(c, 'POD REQUEST'),
-    body: ['Dear Sir/Madam,', '', `Could you please confirm the delivery status of the subject shipment${c.vessel_name ? ` to MV ${c.vessel_name}` : ''} and send us the stamped and signed POD?`,
+    body: ['Dear Sir/Madam,', '', `Could you please confirm the delivery status of the subject shipment${c.vessel_name ? ` to MV ${c.vessel_name.replace(/^\s*M[\/.]?[VT]\.?\s+/i, '')}` : ''} and send us the stamped and signed POD?`,
       ...(c.mawb ? ['', `MAWB: ${c.mawb}`] : []), '', 'Best regards,'].join('\n'),
   }
 }

@@ -11,6 +11,7 @@ import { fmtDate, fmtKg } from '@/lib/format'
 import type { OpsData, ShipmentDetail } from '@/lib/types'
 import { Button, Card, EmptyState, ErrorState, Loading, SectionTitle } from '@/design/ui'
 import BookingConfirmCard from './BookingConfirmCard'
+import OpsMailBox from './OpsMailBox'
 
 const fmtWhen = (iso: string | null | undefined) => (iso ? new Intl.DateTimeFormat('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '—')
 /** datetime-local alanı için yerel saat metni (YYYY-AA-GGTSS:DD). */
@@ -179,6 +180,8 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
     }
   }, [ops, s])
 
+  // Sistem dosya ekleyemediği için pre-alert "ektedir" demez.
+  const preAlertMsg = useMemo(() => { if (!ctx) return { subject: '', body: '' }; const m = renderPreAlert(ctx); return { subject: m.subject, body: m.body.replace('AWB and commercial documents are attached.', 'AWB and commercial documents will follow in a separate e-mail.') } }, [ctx])
   if (o.status === 'loading' && !ops) return <Loading />
   if (!ops || !ctx) return <ErrorState message={o.error?.message ?? 'Operasyon bilgisi yüklenemedi'} onRetry={o.reload} />
   if (!ops.can_operate) {
@@ -243,7 +246,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
               </form>
             )}
             {!adding && error && <ErrorState message={error.message} details={error.details} />}
-            {lastMsg && <CopyBox title="Müşteriye durum bildirimi" msg={lastMsg} />}
+            {lastMsg && <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title="Müşteriye durum bildirimi" msg={lastMsg} />}
             {ops.milestones.length === 0 && !adding ? <p className="m-0 text-sm text-ink-2">Henüz kayıt yok. İlk adım: rezervasyon.</p> : (
               <ol className="m-0 flex list-none flex-col p-0">
                 {ops.milestones.map((m) => (
@@ -288,7 +291,7 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
                         {(p.vehicle_plate || p.driver_name) && <Button variant="secondary" aria-expanded={tpl === p.id} onClick={() => setTpl(tpl === p.id ? null : p.id)}>Bildirim metni</Button>}
                       </span>
                     </div>
-                    {tpl === p.id && <CopyBox title="Müşteriye toplama bildirimi" msg={renderPickupNotice(ctx, p)} />}
+                    {tpl === p.id && <OpsMailBox shipmentId={s.id} target="customer" kind="status_update" title="Müşteriye toplama bildirimi" msg={renderPickupNotice(ctx, p)} />}
                   </li>
                 ))}
               </ul>
@@ -298,13 +301,13 @@ export default function JobOps({ detail, onChanged }: { detail: ShipmentDetail; 
 
         <Card>
           <div className="flex flex-col gap-3">
-            <SectionTitle>Hazır metinler</SectionTitle>
+            <SectionTitle>Acentaya gidecek mailler</SectionTitle>
             <div className="flex flex-wrap gap-2">
               {vessel && <Button variant="secondary" aria-expanded={tpl === 'prealert'} onClick={() => setTpl(tpl === 'prealert' ? null : 'prealert')}>Pre-alert (varış acentasına)</Button>}
               <Button variant="secondary" aria-expanded={tpl === 'pod'} onClick={() => setTpl(tpl === 'pod' ? null : 'pod')}>POD talebi</Button>
             </div>
-            {tpl === 'prealert' && <CopyBox title="Pre-alert" msg={renderPreAlert(ctx)} hint="AWB ve ticari belgeleri e-postaya siz eklersiniz. Eksik alanlar (…) rezervasyon girilince dolar." />}
-            {tpl === 'pod' && <CopyBox title="POD talebi" msg={renderPodRequest(ctx)} />}
+            {tpl === 'prealert' && <OpsMailBox shipmentId={s.id} target="dest_agent" kind="pre_alert" title="Pre-alert (varış acentasına)" msg={preAlertMsg} hint="Sistem henüz dosya ekleyemiyor; bu yüzden metin belgelerin ayrıca gönderileceğini söyler. AWB ve ticari belgeleri kendi postanızdan iletin. Eksik alanlar (…) rezervasyon girilince dolar." />}
+            {tpl === 'pod' && <OpsMailBox shipmentId={s.id} target={vessel ? 'dest_agent' : 'forwarder'} kind="pod_request" title="POD talebi" msg={renderPodRequest(ctx)} />}
           </div>
         </Card>
       </div>
