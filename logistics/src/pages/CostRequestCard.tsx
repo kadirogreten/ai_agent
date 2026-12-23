@@ -94,7 +94,7 @@ export default function CostRequestCard({ shipmentId, onSent, kind = 'airfreight
               <Button onClick={send} disabled={busy || picked.size === 0 || !d.mailbox_connected}><Send size={15} aria-hidden /> {busy ? 'Gönderiliyor…' : `Seçilenlere gönder (${picked.size})`}</Button>
               <Button variant="secondary" onClick={() => setEditing((v) => !v)} disabled={busy}>{editing ? 'Metni kapat' : 'Metni düzenle'}</Button>
             </div>
-            <span className="hint">{dob ? 'Acentadan DOB maliyeti, seçtiği havalimanı, gümrük süresi ve AWB için consignee bilgisi istenir. ' : ''}Her tarafa ayrı mail gider; birbirlerini görmezler. Tek irtibat kişisi varsa mail adıyla ("Dear …,") başlar. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
+            <span className="hint">{dob ? 'SOP'deki DOB soru kalıbı gider: DOB maliyeti, varış havalimanı, gümrük için gereken süre, parçanın havalimanında en geç olması gereken tarih ve AWB için consignee. ' : ''}Her tarafa ayrı mail gider; birbirlerini görmezler. Tek irtibat kişisi varsa mail adıyla ("Dear …,") başlar. Gemi adı sorguya yazılmaz. Konudaki PML numarası sayesinde yanıtlar bu işe bağlanır.</span>
           </>
         )}
       </div>

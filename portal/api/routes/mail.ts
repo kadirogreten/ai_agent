@@ -519,11 +519,11 @@ type AskKind = 'airfreight' | 'dob'
 const askKind = (v: unknown): AskKind => (v === 'dob' ? 'dob' : 'airfreight')
 async function costCandidates(orgId: string, shipment: Row, kind: AskKind = 'airfreight'): Promise<Candidate[]> {
   if (kind === 'dob') {
-    // Varış tarafı: varış ülkesindeki varış / bot acentaları.
+    // Varış tarafı: yalnız DOB yapan varış acentaları (bot acentası ayrı sorulmaz; karar 23.12).
     const rows = await query<{ id: string; name: string; country: string | null; city: string | null; contacts: unknown; asked: boolean }>(
       `SELECT p.id, p.name, p.country, p.city, p.contacts,
               EXISTS (SELECT 1 FROM lg_cost_quotes q WHERE q.shipment_id = $2 AND q.party_id = p.id AND q.kind = 'dob') AS asked
-         FROM lg_parties p WHERE p.org_id = $1 AND p.is_active AND p.roles && ARRAY['destination_agent','boat_agent'] ORDER BY p.name`, [orgId, shipment.id])
+         FROM lg_parties p WHERE p.org_id = $1 AND p.is_active AND 'destination_agent' = ANY(p.roles) ORDER BY p.name`, [orgId, shipment.id])
     const dest = countryKey(shipment.dest_country as string | null)
     return rows.map((p) => ({ id: p.id, name: p.name, country: p.country, city: p.city, emails: contactEmails(p.contacts), contacts: contactList(p.contacts), already_asked: p.asked,
       in_origin: !!dest && dest === countryKey(p.country) }))
