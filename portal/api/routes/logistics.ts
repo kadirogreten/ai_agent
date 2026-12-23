@@ -96,7 +96,7 @@ router.get('/analytics', handle(async ({ user, req }) => {
                 FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
                WHERE s.org_id = $1 AND o.status = 'accepted' AND o.sent_at IS NOT NULL AND o.decided_at >= now() - make_interval(days => $2)) AS days_to_accept`, [org, days]),
     // Kabul edilen teklifler: satış teklifin para biriminde; maliyet kur tablosuyla teklifin para birimine çevrilir. Kuru girilmemiş kalem toplama girmez ve sayılır.
-    query<Row>(`
+    safe(query<Row>(`
       SELECT o.currency, count(*)::int AS jobs, sum(o.total)::float AS revenue,
              COALESCE(sum(c.cost), 0)::float AS cost, (count(*) FILTER (WHERE COALESCE(c.unconverted, 0) > 0))::int AS jobs_with_other_currency
         FROM lg_offers o JOIN lg_shipments s ON s.id = o.shipment_id
@@ -105,7 +105,7 @@ router.get('/analytics', handle(async ({ user, req }) => {
                              LEFT JOIN lg_fx_rates ro ON ro.org_id = s.org_id AND ro.currency = o.currency
                             WHERE q.shipment_id = o.shipment_id AND q.selected AND q.amount IS NOT NULL) c ON true
        WHERE s.org_id = $1 AND o.status = 'accepted' AND o.decided_at >= now() - make_interval(days => $2)
-       GROUP BY o.currency ORDER BY sum(o.total) DESC`, [org, days]),
+       GROUP BY o.currency ORDER BY sum(o.total) DESC`, [org, days]), [] as Row[]),
     query<Row>(`
       SELECT s.id, s.reference, s.vessel_name, b.carrier, b.flight_no, b.flight_date, b.routing, b.mawb
         FROM lg_bookings b JOIN lg_shipments s ON s.id = b.shipment_id
